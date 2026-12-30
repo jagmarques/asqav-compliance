@@ -33121,6 +33121,22 @@ const HUMAN_OVERSIGHT_PATTERNS = [
 ];
 const ERROR_HANDLING_PATTERN = /try\s*:/;
 const EXCEPT_PATTERN = /except\s*(?:\w|[:(])/;
+// File paths originate from PR content, so neutralise markdown and HTML syntax.
+const MARKDOWN_ESCAPE_MAP = {
+    '`': '&#96;',
+    '[': '&#91;',
+    ']': '&#93;',
+    '(': '&#40;',
+    ')': '&#41;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '\\': '&#92;',
+};
+function neutralizeMarkdown(value) {
+    return value
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[`\[\]()<>\\]/g, (ch) => MARKDOWN_ESCAPE_MAP[ch]);
+}
 // Skips build/venv dirs, symlinks, and files over 1 MiB.
 function scanDirectory(dirPath) {
     const results = [];
@@ -33319,7 +33335,7 @@ function generateReport(results) {
             const status = result[key].pass ? ':white_check_mark:' : ':x:';
             return `${status} ${label}`;
         });
-        lines.push(`**\`${result.filePath}\`**`);
+        lines.push(`**\`${neutralizeMarkdown(result.filePath)}\`**`);
         lines.push(`- Frameworks: ${result.frameworks.join(', ')}`);
         lines.push(`- ${checks.join(' | ')}`);
         lines.push('');

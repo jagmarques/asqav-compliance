@@ -259,6 +259,17 @@ test('score is partial when some checks pass', () => {
   assert.ok(report.includes('40/100'), 'Score should be 40/100 (audit + policy = 40)');
 });
 
+// === generateReport: untrusted file paths ===
+
+test('neutralises markdown and HTML injected through file paths', () => {
+  const hostile: string = 'docs/`[click](https://evil.example)<img src=x>`\n.py';
+  const lines: string = generateReport([analyzeFile(hostile, `import openai\n`)]);
+  assert.ok(lines.includes('docs/&#96;&#91;click&#93;&#40;https://evil.example&#41;&lt;img src=x&gt;&#96; .py'),
+    'Path punctuation should render as entities');
+  assert.ok(!lines.includes('[click](https://evil.example)'), 'Markdown link must not survive');
+  assert.ok(!lines.includes('<img src=x>'), 'Raw HTML must not survive');
+});
+
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);
 
 if (failed > 0) {
