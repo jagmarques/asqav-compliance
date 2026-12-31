@@ -33121,7 +33121,7 @@ const HUMAN_OVERSIGHT_PATTERNS = [
 ];
 const ERROR_HANDLING_PATTERN = /try\s*:/;
 const EXCEPT_PATTERN = /except\s*(?:\w|[:(])/;
-// Wrap untrusted file paths in a Markdown code span whose fence exceeds any internal backtick run.
+// Fence paths past any inner backtick run
 function codeSpan(value) {
     const flat = value.replace(/[\r\n]+/g, ' ');
     const runs = flat.match(/`+/g);
