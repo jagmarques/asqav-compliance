@@ -261,13 +261,16 @@ test('score is partial when some checks pass', () => {
 
 // === generateReport: untrusted file paths ===
 
-test('neutralises markdown and HTML injected through file paths', () => {
+test('wraps hostile and benign file paths safely in Markdown code spans', () => {
   const hostile: string = 'docs/`[click](https://evil.example)<img src=x>`\n.py';
-  const lines: string = generateReport([analyzeFile(hostile, `import openai\n`)]);
-  assert.ok(lines.includes('docs/&#96;&#91;click&#93;&#40;https://evil.example&#41;&lt;img src=x&gt;&#96; .py'),
-    'Path punctuation should render as entities');
-  assert.ok(!lines.includes('[click](https://evil.example)'), 'Markdown link must not survive');
-  assert.ok(!lines.includes('<img src=x>'), 'Raw HTML must not survive');
+  const report: string = generateReport([analyzeFile(hostile, `import openai\n`)]);
+  assert.ok(report.includes('**`` docs/`[click](https://evil.example)<img src=x>` .py ``**'),
+    'Hostile path should use a fence longer than any backtick run and flatten newlines');
+
+  const benign: string = 'app/(x)/[id].py';
+  const benignReport: string = generateReport([analyzeFile(benign, `import openai\n`)]);
+  assert.ok(benignReport.includes('**` app/(x)/[id].py `**'),
+    'Benign path with parens and brackets must appear unchanged inside code span');
 });
 
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);

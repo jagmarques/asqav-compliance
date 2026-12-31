@@ -88,22 +88,13 @@ const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = [
 const ERROR_HANDLING_PATTERN: RegExp = /try\s*:/;
 const EXCEPT_PATTERN: RegExp = /except\s*(?:\w|[:(])/;
 
-// File paths originate from PR content, so neutralise markdown and HTML syntax.
-const MARKDOWN_ESCAPE_MAP: Record<string, string> = {
-  '`': '&#96;',
-  '[': '&#91;',
-  ']': '&#93;',
-  '(': '&#40;',
-  ')': '&#41;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '\\': '&#92;',
-};
-
-function neutralizeMarkdown(value: string): string {
-  return value
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/[`\[\]()<>\\]/g, (ch: string) => MARKDOWN_ESCAPE_MAP[ch]);
+// Fence paths past any inner backtick run
+function codeSpan(value: string): string {
+  const flat: string = value.replace(/[\r\n]+/g, ' ');
+  const runs: RegExpMatchArray | null = flat.match(/`+/g);
+  const longest: number = runs ? Math.max(...runs.map((r: string) => r.length)) : 0;
+  const fence: string = '`'.repeat(longest + 1);
+  return `${fence} ${flat} ${fence}`;
 }
 
 // Skips build/venv dirs, symlinks, and files over 1 MiB.
@@ -342,7 +333,7 @@ export function generateReport(results: AnalysisResult[]): string {
       const status: string = result[key].pass ? ':white_check_mark:' : ':x:';
       return `${status} ${label}`;
     });
-    lines.push(`**\`${neutralizeMarkdown(result.filePath)}\`**`);
+    lines.push(`**${codeSpan(result.filePath)}**`);
     lines.push(`- Frameworks: ${result.frameworks.join(', ')}`);
     lines.push(`- ${checks.join(' | ')}`);
     lines.push('');
