@@ -88,6 +88,15 @@ const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = [
 const ERROR_HANDLING_PATTERN: RegExp = /try\s*:/;
 const EXCEPT_PATTERN: RegExp = /except\s*(?:\w|[:(])/;
 
+// Fence paths past any inner backtick run
+function codeSpan(value: string): string {
+  const flat: string = value.replace(/[\r\n]+/g, ' ');
+  const runs: RegExpMatchArray | null = flat.match(/`+/g);
+  const longest: number = runs ? Math.max(...runs.map((r: string) => r.length)) : 0;
+  const fence: string = '`'.repeat(longest + 1);
+  return `${fence} ${flat} ${fence}`;
+}
+
 // Skips build/venv dirs, symlinks, and files over 1 MiB.
 export function scanDirectory(dirPath: string): FileResult[] {
   const results: FileResult[] = [];
@@ -324,7 +333,7 @@ export function generateReport(results: AnalysisResult[]): string {
       const status: string = result[key].pass ? ':white_check_mark:' : ':x:';
       return `${status} ${label}`;
     });
-    lines.push(`**\`${result.filePath}\`**`);
+    lines.push(`**${codeSpan(result.filePath)}**`);
     lines.push(`- Frameworks: ${result.frameworks.join(', ')}`);
     lines.push(`- ${checks.join(' | ')}`);
     lines.push('');

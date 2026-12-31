@@ -33121,6 +33121,14 @@ const HUMAN_OVERSIGHT_PATTERNS = [
 ];
 const ERROR_HANDLING_PATTERN = /try\s*:/;
 const EXCEPT_PATTERN = /except\s*(?:\w|[:(])/;
+// Fence paths past any inner backtick run
+function codeSpan(value) {
+    const flat = value.replace(/[\r\n]+/g, ' ');
+    const runs = flat.match(/`+/g);
+    const longest = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+    const fence = '`'.repeat(longest + 1);
+    return `${fence} ${flat} ${fence}`;
+}
 // Skips build/venv dirs, symlinks, and files over 1 MiB.
 function scanDirectory(dirPath) {
     const results = [];
@@ -33319,7 +33327,7 @@ function generateReport(results) {
             const status = result[key].pass ? ':white_check_mark:' : ':x:';
             return `${status} ${label}`;
         });
-        lines.push(`**\`${result.filePath}\`**`);
+        lines.push(`**${codeSpan(result.filePath)}**`);
         lines.push(`- Frameworks: ${result.frameworks.join(', ')}`);
         lines.push(`- ${checks.join(' | ')}`);
         lines.push('');

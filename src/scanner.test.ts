@@ -259,6 +259,20 @@ test('score is partial when some checks pass', () => {
   assert.ok(report.includes('40/100'), 'Score should be 40/100 (audit + policy = 40)');
 });
 
+// === generateReport: untrusted file paths ===
+
+test('wraps hostile and benign file paths safely in Markdown code spans', () => {
+  const hostile: string = 'docs/`[click](https://evil.example)<img src=x>`\n.py';
+  const report: string = generateReport([analyzeFile(hostile, `import openai\n`)]);
+  assert.ok(report.includes('**`` docs/`[click](https://evil.example)<img src=x>` .py ``**'),
+    'Hostile path should use a fence longer than any backtick run and flatten newlines');
+
+  const benign: string = 'app/(x)/[id].py';
+  const benignReport: string = generateReport([analyzeFile(benign, `import openai\n`)]);
+  assert.ok(benignReport.includes('**` app/(x)/[id].py `**'),
+    'Benign path with parens and brackets must appear unchanged inside code span');
+});
+
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);
 
 if (failed > 0) {
