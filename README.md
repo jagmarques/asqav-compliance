@@ -122,7 +122,7 @@ These checks align with requirements from:
 
 * `github-token`: GitHub token for posting PR comments. Required, defaults to `${{ github.token }}`.
 * `scan-path`: path to scan, relative to the repo root. Optional, defaults to `.` for the entire repo.
-* `fail-on-gaps`: fail the check if governance gaps are found, if no agent file is found, or if a Python file could not be inspected (a symbolic link, unreadable or over 1 MiB). Optional, defaults to `false`.
+* `fail-on-gaps`: fail the check if governance gaps are found, if no agent file is found, if a Python file could not be inspected (a symbolic link, unreadable or over 1 MiB), or if a linked folder or a broken link was not followed. Optional, defaults to `false`.
 
 ## Outputs
 

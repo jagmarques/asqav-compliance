@@ -158,6 +158,18 @@ export function resolveScanRoot(workspace: string, scanPath: string): string {
   return fullReal;
 }
 
+// A link is not followed, so one that can lead to Python code is recorded
+function linkHidesCode(fullPath: string, name: string): boolean {
+  if (name.endsWith('.py')) return true;
+  if (IGNORED_DIRS.has(name)) return false;
+  try {
+    return fs.statSync(fullPath).isDirectory();
+  } catch (err: unknown) {
+    // A broken link can point at a folder this checkout lacks
+    return true;
+  }
+}
+
 function walkDir(dirPath: string, results: FileResult[], skippedFiles: string[]): void {
   let entries: fs.Dirent[];
   try {
@@ -170,7 +182,7 @@ function walkDir(dirPath: string, results: FileResult[], skippedFiles: string[])
   for (const entry of entries) {
     const fullPath: string = path.join(dirPath, entry.name);
     if (entry.isSymbolicLink()) {
-      if (entry.name.endsWith('.py')) skippedFiles.push(fullPath);
+      if (linkHidesCode(fullPath, entry.name)) skippedFiles.push(fullPath);
       continue;
     }
     if (entry.isDirectory()) {
@@ -338,7 +350,7 @@ export function gateFailureMessage(
     reasons.push('no agent files were found in the scan path');
   }
   if (skippedCount > 0) {
-    reasons.push(`${skippedCount} Python file(s) were skipped`);
+    reasons.push(`${skippedCount} Python file(s) or linked folder(s) were skipped`);
   }
   return `AI agent governance scan failed: ${reasons.join('; ')}`;
 }
@@ -346,7 +358,7 @@ export function gateFailureMessage(
 function warningLines(skippedFiles: string[]): string[] {
   if (skippedFiles.length === 0) return [];
   const lines: string[] = [
-    `> **Scan warning:** ${skippedFiles.length} Python file(s) were skipped and could not be inspected.`,
+    `> **Scan warning:** ${skippedFiles.length} Python file(s) or linked folder(s) were skipped and could not be inspected.`,
   ];
   for (const filePath of skippedFiles) {
     lines.push(`> - ${codeSpan(filePath)}`);

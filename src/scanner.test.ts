@@ -574,6 +574,37 @@ test('symlinked child files inside the tree are skipped', () => {
   }
 });
 
+test('a linked folder is recorded and fails the gate', () => {
+  const workspace: string = makeWorkspace();
+  const host: string = makeWorkspace();
+  const gate = (): boolean => {
+    const scan = scanWorkspace(workspace, workspace);
+    return gateFailed(true, countGaps(scan.results), scan.results.length, scan.skippedFiles.length);
+  };
+  try {
+    fs.writeFileSync(path.join(host, 'external.py'), 'import openai\n');
+    fs.writeFileSync(path.join(host, 'notes.txt'), 'text\n');
+    fs.writeFileSync(path.join(workspace, 'agent.py'), COMPLIANT);
+    // NEGCTL: links that lead to a text file or an ignored folder
+    fs.symlinkSync(path.join(host, 'notes.txt'), path.join(workspace, 'notes'));
+    fs.symlinkSync(host, path.join(workspace, 'node_modules'));
+    assert.deepStrictEqual(scanWorkspace(workspace, workspace).skippedFiles, []);
+    assert.strictEqual(gate(), false);
+    for (const target of [host, path.join(host, 'missing')]) {
+      const link: string = path.join(workspace, 'agents');
+      fs.symlinkSync(target, link);
+      const { results, skippedFiles } = scanWorkspace(workspace, workspace);
+      assert.deepStrictEqual(skippedFiles, ['agents'], target);
+      assert.ok(generateReport(results, skippedFiles).includes('` agents `'));
+      assert.strictEqual(gate(), true);
+      fs.unlinkSync(link);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(host, { recursive: true, force: true });
+  }
+});
+
 test('missing path, file path, and unreadable directory fail closed', () => {
   const workspace: string = makeWorkspace();
   try {
@@ -640,7 +671,7 @@ test('oversized file is reported as skipped and never yields score 100', () => {
     assert.strictEqual(scan.skippedFiles.length, 1, 'Oversized file must be recorded');
     const { results, skippedFiles } = scanWorkspace(workspace, workspace);
     const report: string = generateReport(results, skippedFiles);
-    assert.ok(report.includes('1 Python file(s) were skipped'), 'Report must count them');
+    assert.ok(report.includes('1 Python file(s) or linked folder(s) were skipped'), 'Report must count them');
     assert.ok(report.includes('` agent.py `'), 'Report must name them');
     assert.ok(!generateReport([]).includes('were skipped'), 'No skip, no skip warning');
   } finally {
