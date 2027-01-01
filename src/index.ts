@@ -2,18 +2,17 @@ import * as core from '@actions/core';
 import * as github from '@actions/github';
 import * as fs from 'fs';
 import * as path from 'path';
+import { logText } from './log';
 import {
-  scanDirectoryDetailed,
-  analyzeFile,
+  scanWorkspace,
   generateReport,
   computeScore,
   countGaps,
   gateFailed,
   gateFailureMessage,
   resolveScanRoot,
-  sanitizeLogText,
   AnalysisResult,
-  ScanResult,
+  WorkspaceScan,
 } from './scanner';
 
 async function run(): Promise<void> {
@@ -26,7 +25,7 @@ async function run(): Promise<void> {
     const workspaceReal: string = fs.realpathSync(path.resolve(workspace));
     const fullScanPath: string = resolveScanRoot(workspace, scanPath);
 
-    core.info(sanitizeLogText(`Scanning for AI agent governance gaps in: ${fullScanPath}`));
+    logText(`Scanning for AI agent governance gaps in: ${fullScanPath}`);
 
     // Anonymous health ping; never blocks the action even if the network is down.
     try {
@@ -45,14 +44,9 @@ async function run(): Promise<void> {
       core.debug(`Health ping failed: ${message}`);
     }
 
-    const scan: ScanResult = scanDirectoryDetailed(fullScanPath);
-    const agentFiles = scan.files;
-    core.info(`Found ${agentFiles.length} Python file(s) using AI agent frameworks`);
-
-    const results: AnalysisResult[] = agentFiles.map(({ filePath, content }) => {
-      const relativePath: string = path.relative(workspaceReal, filePath);
-      return analyzeFile(relativePath, content);
-    });
+    const scan: WorkspaceScan = scanWorkspace(workspaceReal, fullScanPath);
+    const results: AnalysisResult[] = scan.results;
+    core.info(`Found ${results.length} Python file(s) using AI agent frameworks`);
 
     const report: string = generateReport(results, scan.skippedFiles);
     core.info('Compliance report generated');
@@ -95,7 +89,7 @@ async function run(): Promise<void> {
       }
     } else {
       core.info('Not running in a PR context - printing report to output');
-      core.info(sanitizeLogText(report));
+      logText(report);
     }
 
     const totalFiles: number = results.length;

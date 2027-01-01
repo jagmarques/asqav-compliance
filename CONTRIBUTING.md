@@ -12,7 +12,8 @@ Compliance rules are defined in `src/scanner.ts` as regex patterns. Each governa
 - `POLICY_PATTERNS` - Checks for policy enforcement
 - `REVOCATION_PATTERNS` - Checks for revocation capability
 - `HUMAN_OVERSIGHT_PATTERNS` - Checks for human-in-the-loop
-- `ERROR_HANDLING_PATTERN` - Checks for error handling
+
+Error handling is no pattern: `hasExceptClause` in `src/python-source.ts` looks for an `except` clause in the code.
 
 ### Adding a New Pattern
 
