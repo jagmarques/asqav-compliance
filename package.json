@@ -31,6 +31,6 @@
     "typescript": "^6.0.3"
   },
   "overrides": {
-    "undici": "^6.24.0"
+    "undici": "^6.29.2"
   }
 }

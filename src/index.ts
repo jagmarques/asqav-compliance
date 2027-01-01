@@ -1,7 +1,19 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
+import * as fs from 'fs';
 import * as path from 'path';
-import { scanDirectory, analyzeFile, generateReport, computeScore, AnalysisResult } from './scanner';
+import { logText } from './log';
+import {
+  scanWorkspace,
+  generateReport,
+  computeScore,
+  countGaps,
+  gateFailed,
+  gateFailureMessage,
+  resolveScanRoot,
+  AnalysisResult,
+  WorkspaceScan,
+} from './scanner';
 
 async function run(): Promise<void> {
   try {
@@ -10,9 +22,10 @@ async function run(): Promise<void> {
     const failOnGaps: boolean = core.getInput('fail-on-gaps') === 'true';
 
     const workspace: string = process.env.GITHUB_WORKSPACE || process.cwd();
-    const fullScanPath: string = path.resolve(workspace, scanPath);
+    const workspaceReal: string = fs.realpathSync(path.resolve(workspace));
+    const fullScanPath: string = resolveScanRoot(workspace, scanPath);
 
-    core.info(`Scanning for AI agent governance gaps in: ${fullScanPath}`);
+    logText(`Scanning for AI agent governance gaps in: ${fullScanPath}`);
 
     // Anonymous health ping; never blocks the action even if the network is down.
     try {
@@ -24,19 +37,18 @@ async function run(): Promise<void> {
         timeout: 3000,
         headers: { 'X-Asqav-Source': 'github-action' },
       });
-      req.on('error', () => {});
+      req.on('error', (err: Error) => core.debug(`Health ping failed: ${err.message}`));
       req.end();
-    } catch (e) {}
+    } catch (err: unknown) {
+      const message: string = err instanceof Error ? err.message : String(err);
+      core.debug(`Health ping failed: ${message}`);
+    }
 
-    const agentFiles = scanDirectory(fullScanPath);
-    core.info(`Found ${agentFiles.length} Python file(s) using AI agent frameworks`);
+    const scan: WorkspaceScan = scanWorkspace(workspaceReal, fullScanPath);
+    const results: AnalysisResult[] = scan.results;
+    core.info(`Found ${results.length} Python file(s) using AI agent frameworks`);
 
-    const results: AnalysisResult[] = agentFiles.map(({ filePath, content }) => {
-      const relativePath: string = path.relative(workspace, filePath);
-      return analyzeFile(relativePath, content);
-    });
-
-    const report: string = generateReport(results);
+    const report: string = generateReport(results, scan.skippedFiles);
     core.info('Compliance report generated');
 
     const context = github.context;
@@ -77,20 +89,11 @@ async function run(): Promise<void> {
       }
     } else {
       core.info('Not running in a PR context - printing report to output');
-      core.info(report);
+      logText(report);
     }
 
     const totalFiles: number = results.length;
-    const gapCount: number = results.reduce((sum: number, r: AnalysisResult) => {
-      let gaps: number = 0;
-      if (!r.auditTrail.pass) gaps++;
-      if (!r.policyEnforcement.pass) gaps++;
-      if (!r.revocation.pass) gaps++;
-      if (!r.humanOversight.pass) gaps++;
-      if (!r.errorHandling.pass) gaps++;
-      return sum + gaps;
-    }, 0);
-
+    const gapCount: number = countGaps(results);
     const score: number = computeScore(results);
 
     core.setOutput('score', score.toString());
@@ -98,10 +101,8 @@ async function run(): Promise<void> {
     core.setOutput('gaps', gapCount.toString());
     core.setOutput('report', report);
 
-    if (failOnGaps && gapCount > 0) {
-      core.setFailed(
-        `AI agent governance scan found ${gapCount} gap(s) across ${totalFiles} file(s). Score: ${score}/100`
-      );
+    if (gateFailed(failOnGaps, gapCount, totalFiles, scan.skippedFiles.length)) {
+      core.setFailed(gateFailureMessage(gapCount, totalFiles, score, scan.skippedFiles.length));
     }
   } catch (error: unknown) {
     const message: string = error instanceof Error ? error.message : String(error);
