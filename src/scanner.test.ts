@@ -422,9 +422,13 @@ test('a large file below the limit is read to its end', () => {
   ];
   for (const content of contents) {
     assert.ok(content.length + end.length <= 1024 * 1024, 'Below the limit');
-    assert.ok(frameworksOf(content + end).includes('openai'), content.slice(0, 30));
+    let found: string[] = [];
+    assert.doesNotThrow(() => { found = frameworksOf(content + end); }, `scan: ${content.slice(0, 30)}`);
+    assert.ok(found.includes('openai'), content.slice(0, 30));
   }
-  const report: string = generateReport([analyzeFile('a.py', end)], Array(many).fill('x.py'));
+  let report: string = '';
+  const agent = analyzeFile('a.py', end);
+  assert.doesNotThrow(() => { report = generateReport([agent], Array(many).fill('x.py')); }, 'report');
   assert.ok(report.includes(`${many} Python file(s)`));
 });
 
