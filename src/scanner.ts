@@ -23,70 +23,202 @@ export interface AnalysisResult {
   errorHandling: GovCheck;
 }
 
-const AGENT_FRAMEWORK_PATTERNS: RegExp[] = [
-  /^\s*(?:import\s+(?:langchain|crewai|openai|anthropic|autogen|google\.generativeai|smolagents|llama_index|haystack|semantic_kernel|dspy|pydantic_ai))/m,
-  /^\s*(?:from\s+(?:langchain|crewai|openai|anthropic|autogen|google\.generativeai|smolagents|llama_index|haystack|semantic_kernel|dspy|pydantic_ai)[\s.])/m,
+export interface ScanResult {
+  files: FileResult[];
+  skippedFiles: string[];
+}
+
+const FRAMEWORK_ROOTS: readonly string[] = [
+  'langchain', 'langgraph', 'crewai', 'openai', 'anthropic', 'autogen',
+  'google.generativeai', 'google.genai', 'google.adk', 'smolagents',
+  'llama_index', 'haystack', 'semantic_kernel', 'dspy', 'pydantic_ai',
+  'claude_agent_sdk', 'agents', 'agno', 'mcp',
 ];
 
+// Dependency and cache dirs only; source dirs like build/dist must be scanned
+const IGNORED_DIRS: ReadonlySet<string> = new Set([
+  'node_modules', '.git', '__pycache__', '.venv', 'venv', '.tox',
+  '.mypy_cache', '.pytest_cache',
+]);
+
+const FROM_IMPORT_RE: RegExp = /\bfrom\s+([A-Za-z_][\w.]*)\s+import\s+(\([^)]*\)|[^\n;]+)/g;
+const IMPORT_RE: RegExp =
+  /\bimport\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:[^\S\r\n]*,[^\S\r\n]*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)/g;
+const DYNAMIC_IMPORT_RE: RegExp = /\b(?:import_module|__import__)\s*\(\s*['"]([A-Za-z_][\w.]*)['"]/g;
+
 const AUDIT_TRAIL_PATTERNS: RegExp[] = [
-  /import\s+asqav/,
-  /from\s+asqav\s+import/,
-  /asqav\./,
+  /\bimport\s+asqav\b/,
+  /\bfrom\s+asqav\b/,
+  /\basqav\s*\./,
   /\.sign\s*\(/,
-  /audit_trail/i,
-  /log_action/i,
-  /action_log/i,
-  /audit_log/i,
-  /logging\.getLogger/,
-  /logger\.\w+\(/,
+  /\baudit_trail/i,
+  /\blog_action/i,
+  /\baction_log/i,
+  /\baudit_log/i,
+  /\blogging\.getLogger\b/,
+  /\blogger\s*\.\s*\w+\s*\(/,
 ];
 
 const POLICY_PATTERNS: RegExp[] = [
-  /rate_limit/i,
-  /ratelimit/i,
-  /policy/i,
+  /\brate_limit\b/i,
+  /\bratelimit\b/i,
+  /\bpolicy/i,
   /\bscope\b/i,
-  /allowed_actions/i,
-  /action_gate/i,
-  /\bguard\b/i,
-  /permission/i,
-  /restrict/i,
-  /whitelist/i,
-  /allowlist/i,
-  /max_iterations/i,
-  /max_steps/i,
-  /\btimeout\b/i,
+  /\ballowed_actions\b/i,
+  /\baction_gate\b/i,
+  /\bguard/i,
+  /\bpermission/i,
+  /\brestrict/i,
+  /\bwhitelist/i,
+  /\ballowlist/i,
+  /\bmax_iterations\b/i,
+  /\bmax_steps\b/i,
+  /\btimeout/i,
 ];
 
 const REVOCATION_PATTERNS: RegExp[] = [
-  /revoke/i,
-  /\bdisable[d]?\b/i,
-  /kill_switch/i,
-  /killswitch/i,
-  /suspend/i,
-  /shutdown/i,
-  /terminate/i,
-  /emergency_stop/i,
-  /circuit_breaker/i,
+  /\brevoke/i,
+  /\bdisable/i,
+  /\bkill_switch\b/i,
+  /\bkillswitch\b/i,
+  /\bsuspend/i,
+  /\bshutdown/i,
+  /\bterminate/i,
+  /\bemergency_stop\b/i,
+  /\bcircuit_breaker\b/i,
 ];
 
 const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = [
-  /human_in_the_loop/i,
-  /human_in_loop/i,
-  /hitl/i,
-  /\bapproval\b/i,
-  /approve/i,
-  /multi_party/i,
-  /require_approval/i,
-  /manual_review/i,
-  /human_review/i,
-  /confirm_action/i,
-  /await_confirmation/i,
-  /human_oversight/i,
+  /\bhuman_in_the_loop\b/i,
+  /\bhuman_in_loop\b/i,
+  /\bhitl/i,
+  /\bapproval/i,
+  /\bapprove/i,
+  /\bmulti_party\b/i,
+  /\brequire_approval\b/i,
+  /\bmanual_review\b/i,
+  /\bhuman_review\b/i,
+  /\bconfirm_action\b/i,
+  /\bawait_confirmation\b/i,
+  /\bhuman_oversight\b/i,
 ];
 
-const ERROR_HANDLING_PATTERN: RegExp = /try\s*:/;
-const EXCEPT_PATTERN: RegExp = /except\s*(?:\w|[:(])/;
+const TRY_PATTERN: RegExp = /^[^\S\r\n]*try\b[^\S\r\n]*:/m;
+const EXCEPT_PATTERN: RegExp = /^[^\S\r\n]*except\b/m;
+
+function consumeString(source: string, start: number, out: string[], blank: boolean): number {
+  const quote: string = source[start];
+  const triple: boolean = source.startsWith(quote.repeat(3), start);
+  const delim: string = triple ? quote.repeat(3) : quote;
+  const copy = (text: string): void => {
+    if (blank) {
+      out.push(text.replace(/[^\n]/g, ' '));
+    } else {
+      out.push(text);
+    }
+  };
+  copy(delim);
+  let i: number = start + delim.length;
+  while (i < source.length) {
+    const ch: string = source[i];
+    if (ch === '\\' && i + 1 < source.length) {
+      copy(source.slice(i, i + 2));
+      i += 2;
+      continue;
+    }
+    if (source.startsWith(delim, i)) {
+      copy(delim);
+      return i + delim.length;
+    }
+    if (!triple && ch === '\n') {
+      return i;
+    }
+    copy(ch);
+    i++;
+  }
+  return i;
+}
+
+function stripPython(source: string, blankStrings: boolean): string {
+  const out: string[] = [];
+  let i: number = 0;
+  while (i < source.length) {
+    const ch: string = source[i];
+    if (ch === '#') {
+      while (i < source.length && source[i] !== '\n') {
+        out.push(' ');
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = consumeString(source, i, out, blankStrings);
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
+}
+
+// Strips comments and string literals so checks inspect code tokens only
+export function stripPythonStringsAndComments(source: string): string {
+  return stripPython(source, true);
+}
+
+export function frameworkRoot(moduleName: string): string | null {
+  for (const root of FRAMEWORK_ROOTS) {
+    if (
+      moduleName === root ||
+      moduleName.startsWith(`${root}.`) ||
+      moduleName.startsWith(`${root}_`)
+    ) {
+      return root;
+    }
+  }
+  return null;
+}
+
+function addFramework(found: string[], moduleName: string): void {
+  const root: string | null = frameworkRoot(moduleName);
+  if (root && !found.includes(root)) {
+    found.push(root);
+  }
+}
+
+function addFromImport(found: string[], moduleName: string, names: string): void {
+  if (moduleName === 'google') {
+    for (const name of names.replace(/[()]/g, '').split(',')) {
+      const base: string = name.trim().split(/\s+as\s+/)[0].trim();
+      if (base === 'genai' || base === 'generativeai' || base === 'adk') {
+        addFramework(found, `google.${base}`);
+      }
+    }
+    return;
+  }
+  addFramework(found, moduleName);
+}
+
+export function detectFrameworks(content: string): string[] {
+  const found: string[] = [];
+  const code: string = stripPythonStringsAndComments(content);
+  const fromMatches: IterableIterator<RegExpMatchArray> = code.matchAll(FROM_IMPORT_RE);
+  for (const match of fromMatches) {
+    addFromImport(found, match[1], match[2]);
+  }
+  const withoutFrom: string = code.replace(FROM_IMPORT_RE, (m: string) => ' '.repeat(m.length));
+  for (const match of withoutFrom.matchAll(IMPORT_RE)) {
+    for (const part of match[1].split(',')) {
+      addFramework(found, part.trim().split(/\s+as\s+/)[0].trim());
+    }
+  }
+  // Dynamic imports keep their string argument, so scan comment-free source
+  const commentFree: string = stripPython(content, false);
+  for (const match of commentFree.matchAll(DYNAMIC_IMPORT_RE)) {
+    addFramework(found, match[1]);
+  }
+  return found;
+}
 
 // Fence paths past any inner backtick run
 function codeSpan(value: string): string {
@@ -97,103 +229,137 @@ function codeSpan(value: string): string {
   return `${fence} ${flat} ${fence}`;
 }
 
-// Skips build/venv dirs, symlinks, and files over 1 MiB.
-export function scanDirectory(dirPath: string): FileResult[] {
-  const results: FileResult[] = [];
-
-  function walk(currentPath: string): void {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(currentPath, { withFileTypes: true });
-    } catch (err) {
-      return;
-    }
-
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const fullPath: string = path.join(currentPath, entry.name);
-
-      if (entry.isDirectory()) {
-        const skip: string[] = [
-          'node_modules', '.git', '__pycache__', '.venv', 'venv',
-          'env', '.env', '.tox', '.mypy_cache', '.pytest_cache',
-          'dist', 'build', '.eggs',
-        ];
-        if (!skip.includes(entry.name)) {
-          walk(fullPath);
-        }
-        continue;
-      }
-
-      if (!entry.name.endsWith('.py')) continue;
-
-      const stat: fs.Stats = fs.statSync(fullPath);
-      if (stat.size > 1024 * 1024) continue;
-
-      let content: string;
-      try {
-        content = fs.readFileSync(fullPath, 'utf-8');
-      } catch (err) {
-        continue;
-      }
-
-      const usesAgent: boolean = AGENT_FRAMEWORK_PATTERNS.some((pat: RegExp) => pat.test(content));
-      if (usesAgent) {
-        results.push({ filePath: fullPath, content });
-      }
-    }
-  }
-
-  walk(dirPath);
-  return results;
+function isWithin(parent: string, child: string): boolean {
+  const rel: string = path.relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-function checkPatterns(patterns: RegExp[], content: string): GovCheck {
-  return {
-    pass: patterns.some((p: RegExp) => p.test(content)),
-    matches: patterns
-      .filter((p: RegExp) => p.test(content))
-      .map((p: RegExp) => {
-        const m: RegExpMatchArray | null = content.match(p);
-        return m ? m[0].trim() : null;
-      })
-      .filter((v): v is string => v !== null),
-  };
+// Canonicalizes scan root and rejects symlink or escaping roots
+export function resolveScanRoot(workspace: string, scanPath: string): string {
+  const workspaceLex: string = path.resolve(workspace);
+  const fullLex: string = path.resolve(workspaceLex, scanPath);
+  const stat: fs.Stats = fs.lstatSync(fullLex);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`scan-path is a symbolic link: ${fullLex}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`scan-path is not a directory: ${fullLex}`);
+  }
+  const workspaceReal: string = fs.realpathSync(workspaceLex);
+  const fullReal: string = fs.realpathSync(fullLex);
+  const lexInside: boolean = fullLex === workspaceLex || isWithin(workspaceLex, fullLex);
+  const realInside: boolean = fullReal === workspaceReal || isWithin(workspaceReal, fullReal);
+  if (lexInside && !realInside) {
+    throw new Error(`scan-path resolves outside the workspace: ${fullLex}`);
+  }
+  return fullReal;
+}
+
+function walkDir(dirPath: string, results: FileResult[], skippedFiles: string[]): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch (err: unknown) {
+    const message: string = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to read directory ${dirPath}: ${message}`);
+  }
+
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const fullPath: string = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_DIRS.has(entry.name)) {
+        walkDir(fullPath, results, skippedFiles);
+      }
+      continue;
+    }
+    if (!entry.name.endsWith('.py')) continue;
+    readCandidate(fullPath, results, skippedFiles);
+  }
+}
+
+function readCandidate(fullPath: string, results: FileResult[], skippedFiles: string[]): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(fullPath);
+  } catch (err: unknown) {
+    skippedFiles.push(fullPath);
+    return;
+  }
+  if (!stat.isFile() || stat.size > 1024 * 1024) {
+    skippedFiles.push(fullPath);
+    return;
+  }
+  let content: string;
+  try {
+    content = fs.readFileSync(fullPath, 'utf-8');
+  } catch (err: unknown) {
+    skippedFiles.push(fullPath);
+    return;
+  }
+  if (detectFrameworks(content).length > 0) {
+    results.push({ filePath: fullPath, content });
+  }
+}
+
+export function scanDirectoryDetailed(dirPath: string): ScanResult {
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(dirPath);
+  } catch (err: unknown) {
+    throw new Error(`scan-path does not exist or is unreadable: ${dirPath}`);
+  }
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`scan-path is a symbolic link: ${dirPath}`);
+  }
+  if (!lstat.isDirectory()) {
+    throw new Error(`scan-path is not a directory: ${dirPath}`);
+  }
+  const results: FileResult[] = [];
+  const skippedFiles: string[] = [];
+  walkDir(dirPath, results, skippedFiles);
+  return { files: results, skippedFiles };
+}
+
+export function scanDirectory(dirPath: string): FileResult[] {
+  return scanDirectoryDetailed(dirPath).files;
+}
+
+function checkPatterns(patterns: RegExp[], code: string): GovCheck {
+  const matches: string[] = [];
+  for (const pattern of patterns) {
+    const m: RegExpMatchArray | null = code.match(pattern);
+    if (m && !matches.includes(m[0].trim())) {
+      matches.push(m[0].trim());
+    }
+  }
+  return { pass: matches.length > 0, matches };
+}
+
+function checkErrorHandling(code: string): GovCheck {
+  const tryMatch: RegExpMatchArray | null = code.match(TRY_PATTERN);
+  const exceptMatch: RegExpMatchArray | null = code.match(EXCEPT_PATTERN);
+  if (tryMatch && exceptMatch) {
+    const tryIndex: number = code.lastIndexOf(tryMatch[0]);
+    const exceptIndex: number = code.indexOf(exceptMatch[0]);
+    if (tryIndex >= 0 && exceptIndex > tryIndex) {
+      return { pass: true, matches: ['try/except'] };
+    }
+  }
+  return { pass: false, matches: [] };
 }
 
 export function analyzeFile(filePath: string, content: string): AnalysisResult {
-  const detectedFrameworks: string[] = [];
-  for (const pat of AGENT_FRAMEWORK_PATTERNS) {
-    const match: RegExpMatchArray | null = content.match(pat);
-    if (match) {
-      const line: string = match[0].trim();
-      const fwMatch: RegExpMatchArray | null = line.match(/(?:import|from)\s+([\w.]+)/);
-      if (fwMatch && !detectedFrameworks.includes(fwMatch[1].replace(/\.$/, ''))) {
-        detectedFrameworks.push(fwMatch[1].replace(/\.$/, ''));
-      }
-    }
-  }
-
-  const auditTrail: GovCheck = checkPatterns(AUDIT_TRAIL_PATTERNS, content);
-  const policyEnforcement: GovCheck = checkPatterns(POLICY_PATTERNS, content);
-  const revocation: GovCheck = checkPatterns(REVOCATION_PATTERNS, content);
-  const humanOversight: GovCheck = checkPatterns(HUMAN_OVERSIGHT_PATTERNS, content);
-
-  const hasTry: boolean = ERROR_HANDLING_PATTERN.test(content);
-  const hasExcept: boolean = EXCEPT_PATTERN.test(content);
-  const errorHandling: GovCheck = {
-    pass: hasTry && hasExcept,
-    matches: hasTry && hasExcept ? ['try/except'] : [],
-  };
-
+  const frameworks: string[] = detectFrameworks(content);
+  const code: string = stripPythonStringsAndComments(content);
   return {
     filePath,
-    frameworks: detectedFrameworks,
-    auditTrail,
-    policyEnforcement,
-    revocation,
-    humanOversight,
-    errorHandling,
+    frameworks,
+    auditTrail: checkPatterns(AUDIT_TRAIL_PATTERNS, code),
+    policyEnforcement: checkPatterns(POLICY_PATTERNS, code),
+    revocation: checkPatterns(REVOCATION_PATTERNS, code),
+    humanOversight: checkPatterns(HUMAN_OVERSIGHT_PATTERNS, code),
+    errorHandling: checkErrorHandling(code),
   };
 }
 
@@ -210,7 +376,7 @@ interface CategoryTotal {
   files: string[];
 }
 
-// Canonical ordered list of governance categories; single source for keys + labels.
+// Ordered governance categories; single source for keys + labels
 const GOVERNANCE_CATEGORIES: CategoryDef[] = [
   { key: 'auditTrail', label: 'Audit Trail' },
   { key: 'policyEnforcement', label: 'Policy Enforcement' },
@@ -219,24 +385,88 @@ const GOVERNANCE_CATEGORIES: CategoryDef[] = [
   { key: 'errorHandling', label: 'Error Handling' },
 ];
 
-// Weight each category equally toward a 0-100 compliance score (empty category counts as full).
+// Empty scan scores 0; missing observations never count as compliance
 export function computeScore(results: AnalysisResult[]): number {
+  if (results.length === 0) return 0;
   let score: number = 0;
   for (const { key } of GOVERNANCE_CATEGORIES) {
-    const total: number = results.length;
     const passCount: number = results.filter((r: AnalysisResult) => r[key].pass).length;
-    score += total > 0 ? (passCount / total) * 20 : 20;
+    score += (passCount / results.length) * 20;
   }
   return Math.round(score);
 }
 
-export function generateReport(results: AnalysisResult[]): string {
+export function countGaps(results: AnalysisResult[]): number {
+  let gaps: number = 0;
+  for (const r of results) {
+    if (!r.auditTrail.pass) gaps++;
+    if (!r.policyEnforcement.pass) gaps++;
+    if (!r.revocation.pass) gaps++;
+    if (!r.humanOversight.pass) gaps++;
+    if (!r.errorHandling.pass) gaps++;
+  }
+  return gaps;
+}
+
+export function gateFailed(
+  failOnGaps: boolean,
+  gapCount: number,
+  totalFiles: number,
+  skippedCount: number
+): boolean {
+  if (!failOnGaps) return false;
+  return gapCount > 0 || totalFiles === 0 || skippedCount > 0;
+}
+
+export function gateFailureMessage(
+  gapCount: number,
+  totalFiles: number,
+  score: number,
+  skippedCount: number
+): string {
+  const reasons: string[] = [];
+  if (gapCount > 0) {
+    reasons.push(`${gapCount} gap(s) across ${totalFiles} file(s). Score: ${score}/100`);
+  }
+  if (totalFiles === 0) {
+    reasons.push('no agent files were found in the scan path');
+  }
+  if (skippedCount > 0) {
+    reasons.push(`${skippedCount} Python file(s) were skipped`);
+  }
+  return `AI agent governance scan failed: ${reasons.join('; ')}`;
+}
+
+// Prefixes lines the runner would parse as workflow commands
+export function sanitizeLogText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line: string) => (/^\s*::|^\s*##\[/.test(line) ? `\\${line}` : line))
+    .join('\n');
+}
+
+function warningLines(skippedFiles: string[]): string[] {
+  if (skippedFiles.length === 0) return [];
+  const lines: string[] = [
+    `> **Scan warning:** ${skippedFiles.length} Python file(s) were skipped and could not be inspected.`,
+  ];
+  for (const filePath of skippedFiles) {
+    lines.push(`> - ${codeSpan(filePath)}`);
+  }
+  lines.push('');
+  return lines;
+}
+
+export function generateReport(results: AnalysisResult[], skippedFiles: string[] = []): string {
   if (results.length === 0) {
     return [
       '## :shield: AI Agent Governance Report',
       '',
       '**No AI agent framework usage detected.** No Python files importing known agent frameworks (LangChain, CrewAI, OpenAI, Anthropic, AutoGen, etc.) were found in the scanned path.',
       '',
+      '> **Scan warning:** no agent files were found, so compliance could not be verified.',
+      '',
+      ...warningLines(skippedFiles),
       '---',
       '*Powered by [Asqav](https://asqav.com) - AI agent governance made simple.*',
     ].join('\n');
@@ -283,6 +513,7 @@ export function generateReport(results: AnalysisResult[]): string {
   lines.push(`| **Agent files scanned** | ${results.length} |`);
   lines.push(`| **Frameworks detected** | ${[...new Set(results.flatMap((r: AnalysisResult) => r.frameworks))].join(', ') || 'N/A'} |`);
   lines.push('');
+  lines.push(...warningLines(skippedFiles));
 
   lines.push('### Governance Checks');
   lines.push('');
