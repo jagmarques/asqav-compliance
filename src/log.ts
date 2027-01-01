@@ -7,7 +7,7 @@ import * as core from '@actions/core';
 const COMMAND_RE: RegExp = /^[\s\p{C}]*:\p{C}*:/u;
 const LEGACY_COMMAND_RE: RegExp = /#\p{C}*#\p{C}*\[/gu;
 
-// Breaks every workflow command and keeps all other text as it is
+// Breaks every workflow command; line ends become \n, other text stays
 export function sanitizeLogText(text: string): string {
   return text
     .split(/\r\n|\r|\n/)

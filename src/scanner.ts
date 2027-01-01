@@ -257,7 +257,8 @@ function checkErrorHandling(source: PythonSource): GovCheck {
 
 export function analyzeFile(filePath: string, content: string): AnalysisResult {
   const source: PythonSource = readPython(content);
-  const { code } = source;
+  // \b knows ASCII letters only, so any other letter counts as an underscore
+  const code: string = source.code.replace(/[^\x00-\x7F]/gu, '_');
   return {
     filePath,
     frameworks: detectFrameworks(source),
@@ -423,7 +424,7 @@ export function generateReport(results: AnalysisResult[], skippedFiles: string[]
   lines.push(`| **Agent files scanned** | ${results.length} |`);
   lines.push(`| **Frameworks detected** | ${[...new Set(results.flatMap((r: AnalysisResult) => r.frameworks))].join(', ') || 'N/A'} |`);
   lines.push('');
-  lines.push(...warningLines(skippedFiles));
+  for (const line of warningLines(skippedFiles)) lines.push(line);
 
   lines.push('### Governance Checks');
   lines.push('');

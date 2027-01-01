@@ -375,6 +375,59 @@ test('a dynamic import counts in code and not in a string', () => {
   assert.deepStrictEqual(frameworksOf(`usage = "${call}"\n`), []);
 });
 
+test('the fields of an f-string are code and its text is not', () => {
+  const call: string = "__import__('openai')";
+  const fields: string[] = [
+    `f"{${call}}"`, `x = F'''a\n{${call}}\n'''`, `rf"\\d{${call}}"`, `f"\\{${call}}"`,
+    `f"{{{${call}}}}"`, `f"{x:{${call}}}"`, `f"{d[':']}{f'{${call}}'}"`, `t"{\n${call}\n}"`,
+    `f"{x}{{"\n${call}`, `f"{x:>{w}}}}"\n${call}`, `f"\\""\n${call}`,
+  ];
+  const texts: string[] = [
+    `f"{{${call}}}"`, `f"${call} {x}"`, `f"{x:${call}}"`, `"{${call}}"`, `rb"{${call}}"`,
+    `f"\\"${call}"`, `f"\\N{BULLET}${call}"`,
+  ];
+  for (const line of fields) assert.deepStrictEqual(frameworksOf(`${line}\n`), ['openai'], line);
+  for (const line of texts) assert.deepStrictEqual(frameworksOf(`${line}\n`), [], line);
+  const revokes = (line: string): boolean => analyzeFile('agent.py', line).revocation.pass;
+  assert.ok(!revokes(String.raw`f"\N{DISABLED CAR} {x}"`), 'the name of a character');
+  assert.ok(revokes(String.raw`rf"\N{disabled}"`), 'a field of a raw f-string');
+});
+
+test('yield from and raise from keep the import in their expression', () => {
+  const calls: [string, string[]][] = [
+    ["importlib.import_module('openai').__all__", ['openai']],
+    ["__import__('openai').models.list()", ['openai']],
+    ["importlib.import_module('json').__all__", []],
+  ];
+  for (const [call, found] of calls) {
+    for (const line of ['yield from', 'raise RuntimeError() from']) {
+      assert.deepStrictEqual(frameworksOf(`def run():\n    ${line} ${call}\n`), found, call);
+    }
+  }
+});
+
+test('a loader under another name is not followed', () => {
+  const load = (name: string): string =>
+    `from importlib import import_module as load\n${name}('openai')\n`;
+  assert.deepStrictEqual(frameworksOf(load('load')), []);
+  assert.deepStrictEqual(frameworksOf(load('import_module')), ['openai']);
+});
+
+test('a large file below the limit is read to its end', () => {
+  const many: number = 200000;
+  const end: string = '\nimport openai\n';
+  const contents: string[] = [
+    `from anthropic import (${'x,'.repeat(many)})`, `import ${'x,'.repeat(many)} x`, 'from '.repeat(many),
+    'f"{"" '.repeat(many / 2) + '}"'.repeat(many / 2), `f"${'\\N{'.repeat(many)}"`,
+  ];
+  for (const content of contents) {
+    assert.ok(content.length + end.length <= 1024 * 1024, 'Below the limit');
+    assert.ok(frameworksOf(content + end).includes('openai'), content.slice(0, 30));
+  }
+  const report: string = generateReport([analyzeFile('a.py', end)], Array(many).fill('x.py'));
+  assert.ok(report.includes(`${many} Python file(s)`));
+});
+
 test('only the supported Google modules are frameworks', () => {
   assert.deepStrictEqual(frameworksOf('from google import adk as kit, genai\n'),
     ['google.adk', 'google.genai']);
@@ -406,6 +459,8 @@ test('a name that only starts like a control does not pass', () => {
     ['revocation', 'disable_warnings()', 'agent.disabled = True'],
     ['humanOversight', 'approval_count = 3', 'require_approval(action)'],
     ['humanOversight', 'approval_count += 1', 'approval = ask(user)'],
+    ['policyEnforcement', 'timeouté = 3', 'timeout = 3'],
+    ['humanOversight', 'éapproval = 3', 'approval = 3'],
   ];
   for (const [category, benign, control] of pairs) {
     const passes = (line: string): boolean =>
@@ -424,6 +479,15 @@ test('an except clause counts in code, a try without one does not', () => {
     'nested block');
   assert.ok(!handled('try:', '    run()', 'finally:', '    stop()'), 'try/finally only');
   assert.ok(!handled('"""', ...block, '"""'), 'the same block in a docstring');
+  assert.ok(handled('try:', '    run(', '1)', '    x = f"{', 'y}"', '', '# note', 'except* OSError:', '    stop()'),
+    'lines that end no block');
+  for (const name of ['exceptπ', 'excepté', 'except_']) {
+    assert.ok(!handled('try:', '    run()', `${name} = 1`), name);
+  }
+  assert.ok(!handled('except OSError:', '    stop()'), 'no try');
+  assert.ok(!handled('tryé:', '    run()', 'except OSError:', '    stop()'), 'another word');
+  assert.ok(!handled('try:', '    run()', 'x = 1', 'except OSError:', '    stop()'), 'try has ended');
+  assert.ok(!handled('if x:', '    try:', '        run()', 'except OSError:'), 'try of another block');
 });
 
 test('comment and annotation fixture does not pass any category', () => {
@@ -469,9 +533,41 @@ test('code inside strings is stripped before governance checks', () => {
 
 // === ReDoS regression: whitespace-heavy file stays linear ===
 
-// Finds a line-anchored pattern whose whitespace can run over line ends
-function backtracksOverLines(source: string): boolean {
-  return /\/\^\\s[*+].*\/[a-z]*m/.test(source);
+// The quantified part a pattern starts with, which every new start reads again
+const LEADING_RUN_RE: RegExp =
+  /^(\^?)(?:\((?:\?[:=!])?)*((?:\[(?:\\.|[^\]\\])*\]|\\.|[^\\()[])[*+])/;
+
+// Counts what the leading runs of all patterns used in a scan read of the text
+function leadingReads(scan: (text: string) => void, text: string): number {
+  const exec = RegExp.prototype.exec;
+  const used: Map<string, [RegExp, string]> = new Map();
+  RegExp.prototype.exec = function (this: RegExp, input: string): RegExpExecArray | null {
+    used.set(`${input.length} ${String(this)}`, [this, input]);
+    return exec.call(this, input);
+  };
+  try {
+    scan(text);
+  } finally {
+    RegExp.prototype.exec = exec;
+  }
+  assert.ok(used.size > 10, 'The patterns of the scan are recorded');
+  let reads: number = 0;
+  for (const [pattern, input] of used.values()) {
+    const run: RegExpExecArray | null = LEADING_RUN_RE.exec(pattern.source);
+    if (!run) continue;
+    const reader: RegExp = new RegExp(run[1] + run[2], `${pattern.flags.replace(/[gy]/g, '')}y`);
+    for (let i: number = 0; i < input.length; i++) {
+      reader.lastIndex = i;
+      reads += reader.exec(input)?.[0].length ?? 0;
+    }
+  }
+  return reads;
+}
+
+// Twice the text may cost twice the reads, a repeated scan costs four times
+function growsWithTheFile(scan: (text: string) => void): boolean {
+  return ['\n', ' ', '\t\n'].every((fill: string) =>
+    leadingReads(scan, fill.repeat(2000)) <= 3 * leadingReads(scan, fill.repeat(1000)));
 }
 
 test('whitespace adds no work that grows faster than the file', () => {
@@ -479,12 +575,11 @@ test('whitespace adds no work that grows faster than the file', () => {
   assert.deepStrictEqual(analyzeFile('blank.py', newlines).frameworks, []);
   assert.strictEqual(pythonTokens(readPython(newlines)).length, 100000);
   assert.strictEqual(pythonTokens(readPython(' '.repeat(100000))).length, 0);
+  const scan = (text: string): void => { analyzeFile('blank.py', text); };
+  assert.ok(growsWithTheFile(scan), 'A pattern reads the same whitespace again');
   // NEGCTL: the pattern that made a blank file take quadratic time
-  assert.ok(backtracksOverLines(String.raw`/^\s*(?:import\s+(?:openai))/m,`));
-  for (const name of ['scanner.ts', 'python-source.ts']) {
-    const source: string = fs.readFileSync(path.join(__dirname, name), 'utf-8');
-    assert.ok(!backtracksOverLines(source), name);
-  }
+  const old: RegExp = /^\s*(?:import\s+(?:openai))/m;
+  assert.ok(!growsWithTheFile((text: string) => { scan(text); old.test(text); }));
 });
 
 // === scan root containment and exclusions ===
@@ -732,17 +827,26 @@ function captureLog(text: string): string[] {
 }
 
 test('the job log carries no workflow command from the repository', () => {
-  const commands: string[] = [
-    '::error title=x::forged', '  ::add-mask::x', '##[error]forged',
-    'src/ok ##[add-mask]x', '\\##[error]forged',
+  const commands: [string, string][] = [
+    ['::error title=x::forged', '\\::error title=x::forged'],
+    ['  ::add-mask::x', '\\  ::add-mask::x'],
+    ['##[error]forged', '##\\[error]forged'],
+    ['src/ok ##[add-mask]x', 'src/ok ##\\[add-mask]x'],
+    ['\\##[error]forged', '\\##\\[error]forged'],
   ];
-  for (const command of commands) {
+  for (const [command, logged] of commands) {
     assert.ok(isWorkflowCommand(command), `control: ${command}`);
+    assert.ok(!isWorkflowCommand(logged), logged);
     for (const end of ['\n', '\r', '\r\n']) {
       const lines: string[] = captureLog(`Scanning in: /repo/a${end}${command}${end}b`);
-      assert.deepStrictEqual(lines.filter(isWorkflowCommand), [], command);
-      assert.strictEqual(lines.length, 4, 'Every line is still there');
+      assert.deepStrictEqual(lines, ['Scanning in: /repo/a', logged, 'b', ''], command);
     }
+  }
+});
+
+test('every line end becomes a newline and the lines stay', () => {
+  for (const text of ['a b\r\n\r\nc:: d\r\n', 'a b\r\rc:: d\r', 'a b\n\nc:: d\n']) {
+    assert.strictEqual(sanitizeLogText(text), 'a b\n\nc:: d\n', JSON.stringify(text));
   }
 });
 
