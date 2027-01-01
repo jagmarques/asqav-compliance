@@ -33193,7 +33193,9 @@ function textPiece(text, start, frames) {
     return blankPiece(text, start, closes ? quote.length : Number(!breaksOff));
 }
 function readPython(source) {
-    const text = source.replace(/\r\n?/g, '\n');
+    // Strip a leading UTF-8 BOM before normalizing line endings so both text and code match Python
+    const withoutBom = source.startsWith('\uFEFF') ? source.slice(1) : source;
+    const text = withoutBom.replace(/\r\n?/g, '\n');
     const out = [];
     const frames = [{ part: 'code', quote: '', raw: false, depth: 0 }];
     let i = 0;
@@ -33288,7 +33290,9 @@ function importedModules(source) {
 // True when an except line closes a try of the same indentation
 function hasExceptClause(source) {
     const open = [];
-    for (const [, indent, isTry, isExcept] of source.code.matchAll(CLAUSE_RE)) {
+    for (const [, rawIndent, isTry, isExcept] of source.code.matchAll(CLAUSE_RE)) {
+        // Python resets column to 0 at a form feed in leading indentation
+        const indent = rawIndent.slice(rawIndent.lastIndexOf('\f') + 1);
         while (open.length > 0) {
             const last = open[open.length - 1];
             if (indent !== last && indent.startsWith(last))
@@ -33346,6 +33350,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_FILE_BYTES = void 0;
 exports.resolveScanRoot = resolveScanRoot;
 exports.scanDirectoryDetailed = scanDirectoryDetailed;
 exports.analyzeFile = analyzeFile;
@@ -33369,7 +33374,20 @@ const IGNORED_DIRS = new Set([
     'node_modules', '.git', '__pycache__', '.venv', 'venv', '.tox',
     '.mypy_cache', '.pytest_cache',
 ]);
-const AUDIT_TRAIL_PATTERNS = [
+// Maximum size (in bytes) for a single Python file to be scanned.
+exports.MAX_FILE_BYTES = 1024 * 1024;
+// Convert ASCII \b boundaries to Unicode ID_Continue assertions without mutating source text.
+function unicodeBoundary(pattern) {
+    const source = pattern.source
+        .replace(/^\\b/, '(?<!\\p{ID_Continue})')
+        .replace(/\\b/g, '(?!\\p{ID_Continue})');
+    const flags = pattern.flags.includes('u') ? pattern.flags : `${pattern.flags}u`;
+    return new RegExp(source, flags);
+}
+function unicodePatterns(patterns) {
+    return patterns.map(unicodeBoundary);
+}
+const AUDIT_TRAIL_PATTERNS = unicodePatterns([
     /\bimport\s+asqav\b/,
     /\bfrom\s+asqav\b/,
     /\basqav\s*\./,
@@ -33380,8 +33398,8 @@ const AUDIT_TRAIL_PATTERNS = [
     /\baudit_log/i,
     /\blogging\.getLogger\b/,
     /\blogger\s*\.\s*\w+\s*\(/,
-];
-const POLICY_PATTERNS = [
+]);
+const POLICY_PATTERNS = unicodePatterns([
     /\brate_limit\b/i,
     /\bratelimit\b/i,
     /\bpolicy/i,
@@ -33396,8 +33414,8 @@ const POLICY_PATTERNS = [
     /\bmax_iterations\b/i,
     /\bmax_steps\b/i,
     /\btimeout\b/i,
-];
-const REVOCATION_PATTERNS = [
+]);
+const REVOCATION_PATTERNS = unicodePatterns([
     /\brevoke/i,
     /\bdisabled?\b/i,
     /\bkill_switch\b/i,
@@ -33407,8 +33425,8 @@ const REVOCATION_PATTERNS = [
     /\bterminate/i,
     /\bemergency_stop\b/i,
     /\bcircuit_breaker\b/i,
-];
-const HUMAN_OVERSIGHT_PATTERNS = [
+]);
+const HUMAN_OVERSIGHT_PATTERNS = unicodePatterns([
     /\bhuman_in_the_loop\b/i,
     /\bhuman_in_loop\b/i,
     /\bhitl/i,
@@ -33421,7 +33439,7 @@ const HUMAN_OVERSIGHT_PATTERNS = [
     /\bconfirm_action\b/i,
     /\bawait_confirmation\b/i,
     /\bhuman_oversight\b/i,
-];
+]);
 function frameworkRoot(moduleName) {
     for (const root of FRAMEWORK_ROOTS) {
         if (moduleName === root ||
@@ -33519,7 +33537,7 @@ function readCandidate(fullPath, results, skippedFiles) {
         skippedFiles.push(fullPath);
         return;
     }
-    if (!stat.isFile() || stat.size > 1024 * 1024) {
+    if (!stat.isFile() || stat.size > exports.MAX_FILE_BYTES) {
         skippedFiles.push(fullPath);
         return;
     }
@@ -33570,8 +33588,7 @@ function checkErrorHandling(source) {
 }
 function analyzeFile(filePath, content) {
     const source = (0, python_source_1.readPython)(content);
-    // \b knows ASCII letters only, so any other letter counts as an underscore
-    const code = source.code.replace(/[^\x00-\x7F]/gu, '_');
+    const code = source.code;
     return {
         filePath,
         frameworks: detectFrameworks(source),
@@ -33631,6 +33648,9 @@ function gateFailed(failOnGaps, gapCount, totalFiles, skippedCount) {
         return false;
     return gapCount > 0 || totalFiles === 0 || skippedCount > 0;
 }
+function skippedSummary(skippedCount) {
+    return `${skippedCount} Python file(s), linked folder(s), or unresolved link(s)`;
+}
 function gateFailureMessage(gapCount, totalFiles, score, skippedCount) {
     const reasons = [];
     if (gapCount > 0) {
@@ -33640,7 +33660,7 @@ function gateFailureMessage(gapCount, totalFiles, score, skippedCount) {
         reasons.push('no agent files were found in the scan path');
     }
     if (skippedCount > 0) {
-        reasons.push(`${skippedCount} Python file(s) or linked folder(s) were skipped`);
+        reasons.push(`${skippedSummary(skippedCount)} were skipped`);
     }
     return `AI agent governance scan failed: ${reasons.join('; ')}`;
 }
@@ -33648,7 +33668,7 @@ function warningLines(skippedFiles) {
     if (skippedFiles.length === 0)
         return [];
     const lines = [
-        `> **Scan warning:** ${skippedFiles.length} Python file(s) or linked folder(s) were skipped and could not be inspected.`,
+        `> **Scan warning:** ${skippedSummary(skippedFiles.length)} were skipped and could not be inspected.`,
     ];
     for (const filePath of skippedFiles) {
         lines.push(`> - ${codeSpan(filePath)}`);

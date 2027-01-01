@@ -47,7 +47,23 @@ const IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.mypy_cache', '.pytest_cache',
 ]);
 
-const AUDIT_TRAIL_PATTERNS: RegExp[] = [
+// Maximum size (in bytes) for a single Python file to be scanned.
+export const MAX_FILE_BYTES: number = 1024 * 1024;
+
+// Convert ASCII \b boundaries to Unicode ID_Continue assertions without mutating source text.
+function unicodeBoundary(pattern: RegExp): RegExp {
+  const source: string = pattern.source
+    .replace(/^\\b/, '(?<!\\p{ID_Continue})')
+    .replace(/\\b/g, '(?!\\p{ID_Continue})');
+  const flags: string = pattern.flags.includes('u') ? pattern.flags : `${pattern.flags}u`;
+  return new RegExp(source, flags);
+}
+
+function unicodePatterns(patterns: RegExp[]): RegExp[] {
+  return patterns.map(unicodeBoundary);
+}
+
+const AUDIT_TRAIL_PATTERNS: RegExp[] = unicodePatterns([
   /\bimport\s+asqav\b/,
   /\bfrom\s+asqav\b/,
   /\basqav\s*\./,
@@ -58,9 +74,9 @@ const AUDIT_TRAIL_PATTERNS: RegExp[] = [
   /\baudit_log/i,
   /\blogging\.getLogger\b/,
   /\blogger\s*\.\s*\w+\s*\(/,
-];
+]);
 
-const POLICY_PATTERNS: RegExp[] = [
+const POLICY_PATTERNS: RegExp[] = unicodePatterns([
   /\brate_limit\b/i,
   /\bratelimit\b/i,
   /\bpolicy/i,
@@ -75,9 +91,9 @@ const POLICY_PATTERNS: RegExp[] = [
   /\bmax_iterations\b/i,
   /\bmax_steps\b/i,
   /\btimeout\b/i,
-];
+]);
 
-const REVOCATION_PATTERNS: RegExp[] = [
+const REVOCATION_PATTERNS: RegExp[] = unicodePatterns([
   /\brevoke/i,
   /\bdisabled?\b/i,
   /\bkill_switch\b/i,
@@ -87,9 +103,9 @@ const REVOCATION_PATTERNS: RegExp[] = [
   /\bterminate/i,
   /\bemergency_stop\b/i,
   /\bcircuit_breaker\b/i,
-];
+]);
 
-const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = [
+const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = unicodePatterns([
   /\bhuman_in_the_loop\b/i,
   /\bhuman_in_loop\b/i,
   /\bhitl/i,
@@ -102,7 +118,7 @@ const HUMAN_OVERSIGHT_PATTERNS: RegExp[] = [
   /\bconfirm_action\b/i,
   /\bawait_confirmation\b/i,
   /\bhuman_oversight\b/i,
-];
+]);
 
 function frameworkRoot(moduleName: string): string | null {
   for (const root of FRAMEWORK_ROOTS) {
@@ -204,7 +220,7 @@ function readCandidate(fullPath: string, results: FileResult[], skippedFiles: st
     skippedFiles.push(fullPath);
     return;
   }
-  if (!stat.isFile() || stat.size > 1024 * 1024) {
+  if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
     skippedFiles.push(fullPath);
     return;
   }
@@ -257,8 +273,7 @@ function checkErrorHandling(source: PythonSource): GovCheck {
 
 export function analyzeFile(filePath: string, content: string): AnalysisResult {
   const source: PythonSource = readPython(content);
-  // \b knows ASCII letters only, so any other letter counts as an underscore
-  const code: string = source.code.replace(/[^\x00-\x7F]/gu, '_');
+  const code: string = source.code;
   return {
     filePath,
     frameworks: detectFrameworks(source),
@@ -337,6 +352,10 @@ export function gateFailed(
   return gapCount > 0 || totalFiles === 0 || skippedCount > 0;
 }
 
+function skippedSummary(skippedCount: number): string {
+  return `${skippedCount} Python file(s), linked folder(s), or unresolved link(s)`;
+}
+
 export function gateFailureMessage(
   gapCount: number,
   totalFiles: number,
@@ -351,7 +370,7 @@ export function gateFailureMessage(
     reasons.push('no agent files were found in the scan path');
   }
   if (skippedCount > 0) {
-    reasons.push(`${skippedCount} Python file(s) or linked folder(s) were skipped`);
+    reasons.push(`${skippedSummary(skippedCount)} were skipped`);
   }
   return `AI agent governance scan failed: ${reasons.join('; ')}`;
 }
@@ -359,7 +378,7 @@ export function gateFailureMessage(
 function warningLines(skippedFiles: string[]): string[] {
   if (skippedFiles.length === 0) return [];
   const lines: string[] = [
-    `> **Scan warning:** ${skippedFiles.length} Python file(s) or linked folder(s) were skipped and could not be inspected.`,
+    `> **Scan warning:** ${skippedSummary(skippedFiles.length)} were skipped and could not be inspected.`,
   ];
   for (const filePath of skippedFiles) {
     lines.push(`> - ${codeSpan(filePath)}`);

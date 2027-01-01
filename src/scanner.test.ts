@@ -5,10 +5,12 @@ import * as path from 'path';
 import { logText, sanitizeLogText } from './log';
 import { pythonTokens, readPython } from './python-source';
 import {
+  MAX_FILE_BYTES,
   analyzeFile,
   computeScore,
   countGaps,
   gateFailed,
+  gateFailureMessage,
   generateReport,
   resolveScanRoot,
   scanDirectoryDetailed,
@@ -421,15 +423,28 @@ test('a large file below the limit is read to its end', () => {
     'f"{"" '.repeat(many / 2) + '}"'.repeat(many / 2), `f"${'\\N{'.repeat(many)}"`,
   ];
   for (const content of contents) {
-    assert.ok(content.length + end.length <= 1024 * 1024, 'Below the limit');
+    assert.ok(Buffer.byteLength(content + end, 'utf-8') <= MAX_FILE_BYTES, 'Below the limit');
     let found: string[] = [];
     assert.doesNotThrow(() => { found = frameworksOf(content + end); }, `scan: ${content.slice(0, 30)}`);
     assert.ok(found.includes('openai'), content.slice(0, 30));
   }
+  const workspace: string = makeWorkspace();
+  try {
+    const atLimit: string = path.join(workspace, 'at_limit.py');
+    const overLimit: string = path.join(workspace, 'over_limit.py');
+    const head: string = 'import openai\n';
+    fs.writeFileSync(atLimit, head + 'a'.repeat(MAX_FILE_BYTES - Buffer.byteLength(head, 'utf-8')));
+    fs.writeFileSync(overLimit, head + 'a'.repeat(MAX_FILE_BYTES + 1 - Buffer.byteLength(head, 'utf-8')));
+    const scan = scanDirectoryDetailed(workspace);
+    assert.deepStrictEqual(scan.files.map((f) => path.basename(f.filePath)), ['at_limit.py']);
+    assert.deepStrictEqual(scan.skippedFiles.map((f) => path.basename(f)), ['over_limit.py']);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
   let report: string = '';
   const agent = analyzeFile('a.py', end);
   assert.doesNotThrow(() => { report = generateReport([agent], Array(many).fill('x.py')); }, 'report');
-  assert.ok(report.includes(`${many} Python file(s)`));
+  assert.ok(report.includes(`${many} Python file(s), linked folder(s), or unresolved link(s)`));
 });
 
 test('only the supported Google modules are frameworks', () => {
@@ -455,7 +470,7 @@ test('all three Python line endings give the same result', () => {
 // === governance heuristics: benign text must not pass ===
 
 test('a name that only starts like a control does not pass', () => {
-  type Category = 'policyEnforcement' | 'revocation' | 'humanOversight';
+  type Category = 'auditTrail' | 'policyEnforcement' | 'revocation' | 'humanOversight';
   const pairs: [Category, string, string][] = [
     ['policyEnforcement', 'guardian_name = "x"', 'guard(action)'],
     ['policyEnforcement', 'try:\n    run()\nexcept TimeoutError:\n    pass', 'run(timeout=30)'],
@@ -465,6 +480,11 @@ test('a name that only starts like a control does not pass', () => {
     ['humanOversight', 'approval_count += 1', 'approval = ask(user)'],
     ['policyEnforcement', 'timeouté = 3', 'timeout = 3'],
     ['humanOversight', 'éapproval = 3', 'approval = 3'],
+    ['policyEnforcement', 'rateélimit = 10', 'rate_limit = 10'],
+    ['revocation', 'killπswitch = False', 'kill_switch = False'],
+    ['revocation', 'killéswitch = False', 'kill_switch = False'],
+    ['humanOversight', 'humanéoversight = True', 'human_oversight = True'],
+    ['auditTrail', 'auditélog = []', 'audit_log = []'],
   ];
   for (const [category, benign, control] of pairs) {
     const passes = (line: string): boolean =>
@@ -474,6 +494,21 @@ test('a name that only starts like a control does not pass', () => {
   }
 });
 
+test('a leading UTF-8 BOM does not change analysis or error-handling results', () => {
+  const agent: string = 'import asqav\nimport openai\nrate_limit = 5\n';
+  assert.deepStrictEqual(analyzeFile('agent.py', `\uFEFF${agent}`), analyzeFile('agent.py', agent));
+
+  const tryExcept: string = 'try:\n    import openai\nexcept OSError:\n    pass\n';
+  assert.deepStrictEqual(
+    analyzeFile('agent.py', `\uFEFF${tryExcept}`),
+    analyzeFile('agent.py', tryExcept),
+  );
+  assert.strictEqual(analyzeFile('agent.py', `\uFEFF${tryExcept}`).errorHandling.pass, true);
+
+  const tryFinally: string = 'try:\n    import openai\nfinally:\n    pass\n';
+  assert.strictEqual(analyzeFile('agent.py', `\uFEFF${tryFinally}`).errorHandling.pass, false);
+});
+
 test('an except clause counts in code, a try without one does not', () => {
   const handled = (...lines: string[]): boolean =>
     analyzeFile('agent.py', ['import openai', ...lines, ''].join('\n')).errorHandling.pass;
@@ -481,6 +516,12 @@ test('an except clause counts in code, a try without one does not', () => {
   assert.ok(handled(...block, ...block), 'two consecutive blocks');
   assert.ok(handled('try:', ...block.map((l: string) => `    ${l}`), 'finally:', '    stop()'),
     'nested block');
+  assert.ok(handled('try:', '    run()', '\fexcept OSError:', '    stop()'),
+    'form feed before top-level except');
+  assert.ok(!handled('try:', '    run()', '\f    except OSError:', '    stop()'),
+    'form feed followed by deeper indentation');
+  assert.ok(!handled('    try:', '        run()', '    \fexcept OSError:', '        stop()'),
+    'form feed resets nested except to column 0');
   assert.ok(!handled('try:', '    run()', 'finally:', '    stop()'), 'try/finally only');
   assert.ok(!handled('"""', ...block, '"""'), 'the same block in a docstring');
   assert.ok(handled('try:', '    run(', '1)', '    x = f"{', 'y}"', '', '# note', 'except* OSError:', '    stop()'),
@@ -541,12 +582,12 @@ test('code inside strings is stripped before governance checks', () => {
 const LEADING_RUN_RE: RegExp =
   /^(\^?)(?:\((?:\?[:=!])?)*((?:\[(?:\\.|[^\]\\])*\]|\\.|[^\\()[])[*+])/;
 
-// Counts what the leading runs of all patterns used in a scan read of the text
+// Counts what every regex execution in a scan reads (without deduplicating calls)
 function leadingReads(scan: (text: string) => void, text: string): number {
   const exec = RegExp.prototype.exec;
-  const used: Map<string, [RegExp, string]> = new Map();
+  const used: [RegExp, string][] = [];
   RegExp.prototype.exec = function (this: RegExp, input: string): RegExpExecArray | null {
-    used.set(`${input.length} ${String(this)}`, [this, input]);
+    used.push([this, input]);
     return exec.call(this, input);
   };
   try {
@@ -554,16 +595,25 @@ function leadingReads(scan: (text: string) => void, text: string): number {
   } finally {
     RegExp.prototype.exec = exec;
   }
-  assert.ok(used.size > 10, 'The patterns of the scan are recorded');
+  assert.ok(used.length > 10, 'The patterns of the scan are recorded');
+  const costCache: Map<string, number> = new Map();
   let reads: number = 0;
-  for (const [pattern, input] of used.values()) {
-    const run: RegExpExecArray | null = LEADING_RUN_RE.exec(pattern.source);
-    if (!run) continue;
-    const reader: RegExp = new RegExp(run[1] + run[2], `${pattern.flags.replace(/[gy]/g, '')}y`);
-    for (let i: number = 0; i < input.length; i++) {
-      reader.lastIndex = i;
-      reads += reader.exec(input)?.[0].length ?? 0;
+  for (const [pattern, input] of used) {
+    const key: string = `${pattern.source}\0${pattern.flags}\0${input}`;
+    let cost: number | undefined = costCache.get(key);
+    if (cost === undefined) {
+      cost = 1;
+      const run: RegExpExecArray | null = LEADING_RUN_RE.exec(pattern.source);
+      if (run) {
+        const reader: RegExp = new RegExp(run[1] + run[2], `${pattern.flags.replace(/[gy]/g, '')}y`);
+        for (let i: number = 0; i < input.length; i++) {
+          reader.lastIndex = i;
+          cost += reader.exec(input)?.[0].length ?? 0;
+        }
+      }
+      costCache.set(key, cost);
     }
+    reads += cost;
   }
   return reads;
 }
@@ -584,6 +634,10 @@ test('whitespace adds no work that grows faster than the file', () => {
   // NEGCTL: the pattern that made a blank file take quadratic time
   const old: RegExp = /^\s*(?:import\s+(?:openai))/m;
   assert.ok(!growsWithTheFile((text: string) => { scan(text); old.test(text); }));
+  // NEGCTL: running the real scanner once per input character must be rejected
+  assert.ok(!growsWithTheFile((text: string) => {
+    for (let i: number = 0; i < text.length; i++) scan(text);
+  }));
 });
 
 // === scan root containment and exclusions ===
@@ -684,9 +738,14 @@ test('a linked folder is recorded and fails the gate', () => {
     fs.writeFileSync(path.join(host, 'external.py'), 'import openai\n');
     fs.writeFileSync(path.join(host, 'notes.txt'), 'text\n');
     fs.writeFileSync(path.join(workspace, 'agent.py'), COMPLIANT);
-    // NEGCTL: links that lead to a text file or an ignored folder
+    // NEGCTL: links that lead to a text file or an ignored folder (including broken ignored link)
     fs.symlinkSync(path.join(host, 'notes.txt'), path.join(workspace, 'notes'));
-    fs.symlinkSync(host, path.join(workspace, 'node_modules'));
+    const ignoredLink: string = path.join(workspace, 'node_modules');
+    fs.symlinkSync(host, ignoredLink);
+    assert.deepStrictEqual(scanWorkspace(workspace, workspace).skippedFiles, []);
+    assert.strictEqual(gate(), false);
+    fs.unlinkSync(ignoredLink);
+    fs.symlinkSync(path.join(host, 'missing'), ignoredLink);
     assert.deepStrictEqual(scanWorkspace(workspace, workspace).skippedFiles, []);
     assert.strictEqual(gate(), false);
     for (const target of [host, path.join(host, 'missing')]) {
@@ -698,6 +757,22 @@ test('a linked folder is recorded and fails the gate', () => {
       assert.strictEqual(gate(), true);
       fs.unlinkSync(link);
     }
+    // Dangling non-Python link is described as an unresolved link in both message and report
+    const dangling: string = path.join(workspace, 'notes.txt');
+    fs.symlinkSync(path.join(host, 'missing.txt'), dangling);
+    const danglingScan = scanWorkspace(workspace, workspace);
+    assert.deepStrictEqual(danglingScan.skippedFiles, ['notes.txt']);
+    const msg: string = gateFailureMessage(
+      countGaps(danglingScan.results),
+      danglingScan.results.length,
+      computeScore(danglingScan.results),
+      danglingScan.skippedFiles.length,
+    );
+    assert.ok(msg.includes('1 Python file(s), linked folder(s), or unresolved link(s) were skipped'), msg);
+    const report: string = generateReport(danglingScan.results, danglingScan.skippedFiles);
+    assert.ok(report.includes('1 Python file(s), linked folder(s), or unresolved link(s) were skipped'), report);
+    assert.ok(report.includes('` notes.txt `'), report);
+    fs.unlinkSync(dangling);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(host, { recursive: true, force: true });
@@ -770,7 +845,7 @@ test('oversized file is reported as skipped and never yields score 100', () => {
     assert.strictEqual(scan.skippedFiles.length, 1, 'Oversized file must be recorded');
     const { results, skippedFiles } = scanWorkspace(workspace, workspace);
     const report: string = generateReport(results, skippedFiles);
-    assert.ok(report.includes('1 Python file(s) or linked folder(s) were skipped'), 'Report must count them');
+    assert.ok(report.includes('1 Python file(s), linked folder(s), or unresolved link(s) were skipped'), 'Report must count them');
     assert.ok(report.includes('` agent.py `'), 'Report must name them');
     assert.ok(!generateReport([]).includes('were skipped'), 'No skip, no skip warning');
   } finally {

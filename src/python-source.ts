@@ -149,7 +149,9 @@ function textPiece(text: string, start: number, frames: Frame[]): Piece {
 }
 
 export function readPython(source: string): PythonSource {
-  const text: string = source.replace(/\r\n?/g, '\n');
+  // Strip a leading UTF-8 BOM before normalizing line endings so both text and code match Python
+  const withoutBom: string = source.startsWith('\uFEFF') ? source.slice(1) : source;
+  const text: string = withoutBom.replace(/\r\n?/g, '\n');
   const out: string[] = [];
   const frames: Frame[] = [{ part: 'code', quote: '', raw: false, depth: 0 }];
   let i: number = 0;
@@ -247,7 +249,9 @@ export function importedModules(source: PythonSource): string[] {
 // True when an except line closes a try of the same indentation
 export function hasExceptClause(source: PythonSource): boolean {
   const open: string[] = [];
-  for (const [, indent, isTry, isExcept] of source.code.matchAll(CLAUSE_RE)) {
+  for (const [, rawIndent, isTry, isExcept] of source.code.matchAll(CLAUSE_RE)) {
+    // Python resets column to 0 at a form feed in leading indentation
+    const indent: string = rawIndent.slice(rawIndent.lastIndexOf('\f') + 1);
     while (open.length > 0) {
       const last: string = open[open.length - 1];
       if (indent !== last && indent.startsWith(last)) break;
