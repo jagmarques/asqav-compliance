@@ -33053,7 +33053,7 @@ const core = __importStar(__nccwpck_require__(7484));
 // and its text comparison can ignore invisible characters
 const COMMAND_RE = /^[\s\p{C}]*:\p{C}*:/u;
 const LEGACY_COMMAND_RE = /#\p{C}*#\p{C}*\[/gu;
-// Breaks every workflow command and keeps all other text as it is
+// Breaks every workflow command; line ends become \n, other text stays
 function sanitizeLogText(text) {
     return text
         .split(/\r\n|\r|\n/)
@@ -33082,6 +33082,10 @@ exports.hasExceptClause = hasExceptClause;
 const TOKEN_RE = /"""[^"]*"""|'''[^']*'''|"[^"\n]*"|'[^'\n]*'|[\p{ID_Start}_]\p{ID_Continue}*|\n|\S/gu;
 const NAME_RE = /^[\p{ID_Start}_]/u;
 const QUOTE_RE = /^(?:"""|'''|"|')/;
+const F_PREFIX_RE = /(?:^|[^\p{ID_Continue}])([rR]?[fFtT]|[fFtT][rR])$/u;
+const NAMED_CHARACTER_RE = /\\N\{[^{}\\'"\n]*\}?/y;
+const CLAUSE_RE = /^([ \t\f]*)(?:(try)[ \t\f]*:|(except)(?!\p{ID_Continue})|\S)/gmu;
+const IMPORT_KEYWORDS = new Set(['import', 'as', 'from']);
 function quoteAt(text, start) {
     const triple = text[start].repeat(3);
     return text.startsWith(triple, start) ? triple : text[start];
@@ -33123,16 +33127,80 @@ function bracketStep(code) {
         return 1;
     return code === ')' || code === ']' || code === '}' ? -1 : 0;
 }
+function blankPiece(text, start, length) {
+    const end = Math.min(start + length, text.length);
+    return { end, code: ' '.repeat(end - start) };
+}
+// The f-string or t-string whose opening quote stands here
+function fStringAt(text, start) {
+    if (text[start] !== '"' && text[start] !== "'")
+        return null;
+    const prefix = text.slice(Math.max(0, start - 3), start).match(F_PREFIX_RE)?.[1];
+    if (prefix === undefined)
+        return null;
+    return { part: 'text', quote: quoteAt(text, start), raw: /r/i.test(prefix), depth: 0 };
+}
+function codePiece(text, start, frames) {
+    const opened = fStringAt(text, start);
+    if (opened) {
+        frames.push(opened);
+        return blankPiece(text, start, opened.quote.length);
+    }
+    const frame = frames[frames.length - 1];
+    const inField = frames.length > 1;
+    if (inField && frame.depth === 0 && text[start] === ':') {
+        frames.push({ ...frames[frames.length - 2], part: 'format' });
+        return blankPiece(text, start, 1);
+    }
+    if (inField && frame.depth === 0 && text[start] === '}') {
+        frames.pop();
+        return { end: start + 1, code: '}' };
+    }
+    const piece = nextPiece(text, start);
+    frame.depth = Math.max(0, frame.depth + bracketStep(piece.code));
+    // A newline inside brackets does not end the statement
+    const joins = piece.code === '\n' && (inField || frame.depth > 0);
+    return joins ? { end: piece.end, code: ' ' } : piece;
+}
+// A backslash never hides a brace, only \N{name} has braces of its own
+function escapeLength(text, start, raw) {
+    if (text[start + 1] === '{' || text[start + 1] === '}')
+        return 1;
+    NAMED_CHARACTER_RE.lastIndex = start;
+    return raw ? 2 : NAMED_CHARACTER_RE.exec(text)?.[0].length ?? 2;
+}
+function textPiece(text, start, frames) {
+    const { part, quote, raw } = frames[frames.length - 1];
+    const ch = text[start];
+    if (ch === '\\')
+        return blankPiece(text, start, escapeLength(text, start, raw));
+    if (ch === '{') {
+        if (part === 'text' && text[start + 1] === '{')
+            return blankPiece(text, start, 2);
+        frames.push({ part: 'code', quote, raw, depth: 0 });
+        return { end: start + 1, code: '{' };
+    }
+    if (part === 'format') {
+        if (ch !== '}')
+            return blankPiece(text, start, 1);
+        frames.splice(-2);
+        return { end: start + 1, code: '}' };
+    }
+    const closes = text.startsWith(quote, start);
+    const breaksOff = quote.length === 1 && ch === '\n';
+    if (closes || breaksOff)
+        frames.pop();
+    return blankPiece(text, start, closes ? quote.length : Number(!breaksOff));
+}
 function readPython(source) {
     const text = source.replace(/\r\n?/g, '\n');
     const out = [];
-    let depth = 0;
+    const frames = [{ part: 'code', quote: '', raw: false, depth: 0 }];
     let i = 0;
     while (i < text.length) {
-        const piece = nextPiece(text, i);
-        depth = Math.max(0, depth + bracketStep(piece.code));
-        // A newline inside brackets does not end the statement
-        out.push(depth > 0 && piece.code === '\n' ? ' ' : piece.code);
+        const inCode = frames[frames.length - 1].part === 'code';
+        const piece = (inCode ? codePiece : textPiece)(text, i, frames);
+        out.push(piece.code);
         i = piece.end;
     }
     return { text, code: out.join('') };
@@ -33155,10 +33223,11 @@ function isCode(token, text) {
 function isNamePart(token) {
     if (token === undefined || token.isString)
         return false;
-    if (token.text === 'import' || token.text === 'as')
+    if (IMPORT_KEYWORDS.has(token.text))
         return false;
     return token.text === '.' || NAME_RE.test(token.text);
 }
+// A relative name keeps its leading dot, so it matches no package
 function readDotted(tokens, start) {
     let next = start;
     while (isNamePart(tokens[next]))
@@ -33181,11 +33250,14 @@ function readNames(tokens, start, names) {
 }
 function readFrom(tokens, start, modules) {
     const source = readDotted(tokens, start);
+    // "yield from" and "raise from" take an expression that is read on its own
     if (!isCode(tokens[source.next], 'import'))
-        return source.next;
+        return start;
     const names = [];
     const next = readNames(tokens, source.next + 1, names);
-    modules.push(source.name, ...names.map((name) => `${source.name}.${name}`));
+    modules.push(source.name);
+    for (const name of names)
+        modules.push(`${source.name}.${name}`);
     return next;
 }
 function readDynamic(tokens, start, modules) {
@@ -33200,8 +33272,8 @@ const IMPORT_READERS = new Map([
     ['import_module', readDynamic],
     ['__import__', readDynamic],
 ]);
-// Full names of every module the code imports, in source order
-// A relative name keeps its leading dot, so it matches no package
+// Modules named by import statements, import_module("x") and __import__("x")
+// A loader that the code gives another name is not followed
 function importedModules(source) {
     const tokens = pythonTokens(source);
     const modules = [];
@@ -33213,9 +33285,22 @@ function importedModules(source) {
     }
     return modules;
 }
-// Python allows except only as a clause of a try, so the line proves both
+// True when an except line closes a try of the same indentation
 function hasExceptClause(source) {
-    return /^[ \t\f]*except\b/m.test(source.code);
+    const open = [];
+    for (const [, indent, isTry, isExcept] of source.code.matchAll(CLAUSE_RE)) {
+        while (open.length > 0) {
+            const last = open[open.length - 1];
+            if (indent !== last && indent.startsWith(last))
+                break;
+            if (isExcept && indent === last)
+                return true;
+            open.pop();
+        }
+        if (isTry)
+            open.push(indent);
+    }
+    return false;
 }
 
 
@@ -33384,6 +33469,20 @@ function resolveScanRoot(workspace, scanPath) {
     }
     return fullReal;
 }
+// A link is not followed, so one that can lead to Python code is recorded
+function linkHidesCode(fullPath, name) {
+    if (name.endsWith('.py'))
+        return true;
+    if (IGNORED_DIRS.has(name))
+        return false;
+    try {
+        return fs.statSync(fullPath).isDirectory();
+    }
+    catch (err) {
+        // A broken link can point at a folder this checkout lacks
+        return true;
+    }
+}
 function walkDir(dirPath, results, skippedFiles) {
     let entries;
     try {
@@ -33396,7 +33495,7 @@ function walkDir(dirPath, results, skippedFiles) {
     for (const entry of entries) {
         const fullPath = path.join(dirPath, entry.name);
         if (entry.isSymbolicLink()) {
-            if (entry.name.endsWith('.py'))
+            if (linkHidesCode(fullPath, entry.name))
                 skippedFiles.push(fullPath);
             continue;
         }
@@ -33471,7 +33570,8 @@ function checkErrorHandling(source) {
 }
 function analyzeFile(filePath, content) {
     const source = (0, python_source_1.readPython)(content);
-    const { code } = source;
+    // \b knows ASCII letters only, so any other letter counts as an underscore
+    const code = source.code.replace(/[^\x00-\x7F]/gu, '_');
     return {
         filePath,
         frameworks: detectFrameworks(source),
@@ -33540,7 +33640,7 @@ function gateFailureMessage(gapCount, totalFiles, score, skippedCount) {
         reasons.push('no agent files were found in the scan path');
     }
     if (skippedCount > 0) {
-        reasons.push(`${skippedCount} Python file(s) were skipped`);
+        reasons.push(`${skippedCount} Python file(s) or linked folder(s) were skipped`);
     }
     return `AI agent governance scan failed: ${reasons.join('; ')}`;
 }
@@ -33548,7 +33648,7 @@ function warningLines(skippedFiles) {
     if (skippedFiles.length === 0)
         return [];
     const lines = [
-        `> **Scan warning:** ${skippedFiles.length} Python file(s) were skipped and could not be inspected.`,
+        `> **Scan warning:** ${skippedFiles.length} Python file(s) or linked folder(s) were skipped and could not be inspected.`,
     ];
     for (const filePath of skippedFiles) {
         lines.push(`> - ${codeSpan(filePath)}`);
@@ -33609,7 +33709,8 @@ function generateReport(results, skippedFiles = []) {
     lines.push(`| **Agent files scanned** | ${results.length} |`);
     lines.push(`| **Frameworks detected** | ${[...new Set(results.flatMap((r) => r.frameworks))].join(', ') || 'N/A'} |`);
     lines.push('');
-    lines.push(...warningLines(skippedFiles));
+    for (const line of warningLines(skippedFiles))
+        lines.push(line);
     lines.push('### Governance Checks');
     lines.push('');
     lines.push('| Category | Status | Details |');
