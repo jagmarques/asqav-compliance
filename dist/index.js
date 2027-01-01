@@ -32917,6 +32917,7 @@ const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
 const fs = __importStar(__nccwpck_require__(9896));
 const path = __importStar(__nccwpck_require__(6928));
+const log_1 = __nccwpck_require__(5625);
 const scanner_1 = __nccwpck_require__(4105);
 async function run() {
     try {
@@ -32926,7 +32927,7 @@ async function run() {
         const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
         const workspaceReal = fs.realpathSync(path.resolve(workspace));
         const fullScanPath = (0, scanner_1.resolveScanRoot)(workspace, scanPath);
-        core.info((0, scanner_1.sanitizeLogText)(`Scanning for AI agent governance gaps in: ${fullScanPath}`));
+        (0, log_1.logText)(`Scanning for AI agent governance gaps in: ${fullScanPath}`);
         // Anonymous health ping; never blocks the action even if the network is down.
         try {
             const https = __nccwpck_require__(5692);
@@ -32944,13 +32945,9 @@ async function run() {
             const message = err instanceof Error ? err.message : String(err);
             core.debug(`Health ping failed: ${message}`);
         }
-        const scan = (0, scanner_1.scanDirectoryDetailed)(fullScanPath);
-        const agentFiles = scan.files;
-        core.info(`Found ${agentFiles.length} Python file(s) using AI agent frameworks`);
-        const results = agentFiles.map(({ filePath, content }) => {
-            const relativePath = path.relative(workspaceReal, filePath);
-            return (0, scanner_1.analyzeFile)(relativePath, content);
-        });
+        const scan = (0, scanner_1.scanWorkspace)(workspaceReal, fullScanPath);
+        const results = scan.results;
+        core.info(`Found ${results.length} Python file(s) using AI agent frameworks`);
         const report = (0, scanner_1.generateReport)(results, scan.skippedFiles);
         core.info('Compliance report generated');
         const context = github.context;
@@ -32986,7 +32983,7 @@ async function run() {
         }
         else {
             core.info('Not running in a PR context - printing report to output');
-            core.info((0, scanner_1.sanitizeLogText)(report));
+            (0, log_1.logText)(report);
         }
         const totalFiles = results.length;
         const gapCount = (0, scanner_1.countGaps)(results);
@@ -33005,6 +33002,221 @@ async function run() {
     }
 }
 run();
+
+
+/***/ }),
+
+/***/ 5625:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+// Writes text from the scanned repository to the job log
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.sanitizeLogText = sanitizeLogText;
+exports.logText = logText;
+const core = __importStar(__nccwpck_require__(7484));
+// The runner trims a line before it looks for "::", finds "##[" anywhere,
+// and its text comparison can ignore invisible characters
+const COMMAND_RE = /^[\s\p{C}]*:\p{C}*:/u;
+const LEGACY_COMMAND_RE = /#\p{C}*#\p{C}*\[/gu;
+// Breaks every workflow command and keeps all other text as it is
+function sanitizeLogText(text) {
+    return text
+        .split(/\r\n|\r|\n/)
+        .map((line) => (COMMAND_RE.test(line) ? `\\${line}` : line))
+        .map((line) => line.replace(LEGACY_COMMAND_RE, '##\\['))
+        .join('\n');
+}
+function logText(text) {
+    core.info(sanitizeLogText(text));
+}
+
+
+/***/ }),
+
+/***/ 9911:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+// Reads Python source well enough to tell code from strings and comments
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.readPython = readPython;
+exports.pythonTokens = pythonTokens;
+exports.importedModules = importedModules;
+exports.hasExceptClause = hasExceptClause;
+const TOKEN_RE = /"""[^"]*"""|'''[^']*'''|"[^"\n]*"|'[^'\n]*'|[\p{ID_Start}_]\p{ID_Continue}*|\n|\S/gu;
+const NAME_RE = /^[\p{ID_Start}_]/u;
+const QUOTE_RE = /^(?:"""|'''|"|')/;
+function quoteAt(text, start) {
+    const triple = text[start].repeat(3);
+    return text.startsWith(triple, start) ? triple : text[start];
+}
+// Offset of the closing quote, or of the place where the string breaks off
+function stringStop(text, start, quote) {
+    let i = start;
+    while (i < text.length && !text.startsWith(quote, i)) {
+        if (quote.length === 1 && text[i] === '\n')
+            return i;
+        i += text[i] === '\\' ? 2 : 1;
+    }
+    return Math.min(i, text.length);
+}
+function stringPiece(text, start) {
+    const quote = quoteAt(text, start);
+    const stop = stringStop(text, start + quote.length, quote);
+    if (!text.startsWith(quote, stop)) {
+        return { end: stop, code: ' '.repeat(stop - start) };
+    }
+    const blank = ' '.repeat(stop - start - quote.length);
+    return { end: stop + quote.length, code: quote + blank + quote };
+}
+function nextPiece(text, start) {
+    const ch = text[start];
+    if (ch === '#') {
+        const newline = text.indexOf('\n', start);
+        const end = newline < 0 ? text.length : newline;
+        return { end, code: ' '.repeat(end - start) };
+    }
+    if (ch === '"' || ch === "'")
+        return stringPiece(text, start);
+    if (text.startsWith('\\\n', start))
+        return { end: start + 2, code: '  ' };
+    return { end: start + 1, code: ch };
+}
+function bracketStep(code) {
+    if (code === '(' || code === '[' || code === '{')
+        return 1;
+    return code === ')' || code === ']' || code === '}' ? -1 : 0;
+}
+function readPython(source) {
+    const text = source.replace(/\r\n?/g, '\n');
+    const out = [];
+    let depth = 0;
+    let i = 0;
+    while (i < text.length) {
+        const piece = nextPiece(text, i);
+        depth = Math.max(0, depth + bracketStep(piece.code));
+        // A newline inside brackets does not end the statement
+        out.push(depth > 0 && piece.code === '\n' ? ' ' : piece.code);
+        i = piece.end;
+    }
+    return { text, code: out.join('') };
+}
+function pythonTokens(source) {
+    const tokens = [];
+    for (const match of source.code.matchAll(TOKEN_RE)) {
+        const raw = match[0];
+        const quote = raw.match(QUOTE_RE)?.[0] ?? '';
+        const isString = quote !== '' && raw.length >= 2 * quote.length;
+        const start = (match.index ?? 0) + quote.length;
+        const end = start + raw.length - 2 * quote.length;
+        tokens.push({ text: isString ? source.text.slice(start, end) : raw, isString });
+    }
+    return tokens;
+}
+function isCode(token, text) {
+    return token !== undefined && !token.isString && token.text === text;
+}
+function isNamePart(token) {
+    if (token === undefined || token.isString)
+        return false;
+    if (token.text === 'import' || token.text === 'as')
+        return false;
+    return token.text === '.' || NAME_RE.test(token.text);
+}
+function readDotted(tokens, start) {
+    let next = start;
+    while (isNamePart(tokens[next]))
+        next++;
+    const name = tokens.slice(start, next).map((t) => t.text).join('');
+    return { name, next };
+}
+// Reads "a, b.c as d" with or without brackets and adds a and b.c
+function readNames(tokens, start, names) {
+    let i = isCode(tokens[start], '(') ? start + 1 : start;
+    for (;;) {
+        const item = readDotted(tokens, i);
+        if (item.name !== '')
+            names.push(item.name);
+        i = isCode(tokens[item.next], 'as') ? item.next + 2 : item.next;
+        if (!isCode(tokens[i], ','))
+            return i;
+        i++;
+    }
+}
+function readFrom(tokens, start, modules) {
+    const source = readDotted(tokens, start);
+    if (!isCode(tokens[source.next], 'import'))
+        return source.next;
+    const names = [];
+    const next = readNames(tokens, source.next + 1, names);
+    modules.push(source.name, ...names.map((name) => `${source.name}.${name}`));
+    return next;
+}
+function readDynamic(tokens, start, modules) {
+    const argument = tokens[start + 1];
+    if (isCode(tokens[start], '(') && argument?.isString)
+        modules.push(argument.text);
+    return start;
+}
+const IMPORT_READERS = new Map([
+    ['from', readFrom],
+    ['import', readNames],
+    ['import_module', readDynamic],
+    ['__import__', readDynamic],
+]);
+// Full names of every module the code imports, in source order
+// A relative name keeps its leading dot, so it matches no package
+function importedModules(source) {
+    const tokens = pythonTokens(source);
+    const modules = [];
+    let i = 0;
+    while (i < tokens.length) {
+        const token = tokens[i];
+        const reader = token.isString ? undefined : IMPORT_READERS.get(token.text);
+        i = reader ? reader(tokens, i + 1, modules) : i + 1;
+    }
+    return modules;
+}
+// Python allows except only as a clause of a try, so the line proves both
+function hasExceptClause(source) {
+    return /^[ \t\f]*except\b/m.test(source.code);
+}
 
 
 /***/ }),
@@ -33049,21 +33261,18 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.stripPythonStringsAndComments = stripPythonStringsAndComments;
-exports.frameworkRoot = frameworkRoot;
-exports.detectFrameworks = detectFrameworks;
 exports.resolveScanRoot = resolveScanRoot;
 exports.scanDirectoryDetailed = scanDirectoryDetailed;
-exports.scanDirectory = scanDirectory;
 exports.analyzeFile = analyzeFile;
+exports.scanWorkspace = scanWorkspace;
 exports.computeScore = computeScore;
 exports.countGaps = countGaps;
 exports.gateFailed = gateFailed;
 exports.gateFailureMessage = gateFailureMessage;
-exports.sanitizeLogText = sanitizeLogText;
 exports.generateReport = generateReport;
 const fs = __importStar(__nccwpck_require__(9896));
 const path = __importStar(__nccwpck_require__(6928));
+const python_source_1 = __nccwpck_require__(9911);
 const FRAMEWORK_ROOTS = [
     'langchain', 'langgraph', 'crewai', 'openai', 'anthropic', 'autogen',
     'google.generativeai', 'google.genai', 'google.adk', 'smolagents',
@@ -33075,9 +33284,6 @@ const IGNORED_DIRS = new Set([
     'node_modules', '.git', '__pycache__', '.venv', 'venv', '.tox',
     '.mypy_cache', '.pytest_cache',
 ]);
-const FROM_IMPORT_RE = /\bfrom\s+([A-Za-z_][\w.]*)\s+import\s+(\([^)]*\)|[^\n;]+)/g;
-const IMPORT_RE = /\bimport\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:[^\S\r\n]*,[^\S\r\n]*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)/g;
-const DYNAMIC_IMPORT_RE = /\b(?:import_module|__import__)\s*\(\s*['"]([A-Za-z_][\w.]*)['"]/g;
 const AUDIT_TRAIL_PATTERNS = [
     /\bimport\s+asqav\b/,
     /\bfrom\s+asqav\b/,
@@ -33097,18 +33303,18 @@ const POLICY_PATTERNS = [
     /\bscope\b/i,
     /\ballowed_actions\b/i,
     /\baction_gate\b/i,
-    /\bguard/i,
+    /\bguard\b/i,
     /\bpermission/i,
     /\brestrict/i,
     /\bwhitelist/i,
     /\ballowlist/i,
     /\bmax_iterations\b/i,
     /\bmax_steps\b/i,
-    /\btimeout/i,
+    /\btimeout\b/i,
 ];
 const REVOCATION_PATTERNS = [
     /\brevoke/i,
-    /\bdisable/i,
+    /\bdisabled?\b/i,
     /\bkill_switch\b/i,
     /\bkillswitch\b/i,
     /\bsuspend/i,
@@ -33121,7 +33327,7 @@ const HUMAN_OVERSIGHT_PATTERNS = [
     /\bhuman_in_the_loop\b/i,
     /\bhuman_in_loop\b/i,
     /\bhitl/i,
-    /\bapproval/i,
+    /\bapproval\b/i,
     /\bapprove/i,
     /\bmulti_party\b/i,
     /\brequire_approval\b/i,
@@ -33131,66 +33337,6 @@ const HUMAN_OVERSIGHT_PATTERNS = [
     /\bawait_confirmation\b/i,
     /\bhuman_oversight\b/i,
 ];
-const TRY_PATTERN = /^[^\S\r\n]*try\b[^\S\r\n]*:/m;
-const EXCEPT_PATTERN = /^[^\S\r\n]*except\b/m;
-function consumeString(source, start, out, blank) {
-    const quote = source[start];
-    const triple = source.startsWith(quote.repeat(3), start);
-    const delim = triple ? quote.repeat(3) : quote;
-    const copy = (text) => {
-        if (blank) {
-            out.push(text.replace(/[^\n]/g, ' '));
-        }
-        else {
-            out.push(text);
-        }
-    };
-    copy(delim);
-    let i = start + delim.length;
-    while (i < source.length) {
-        const ch = source[i];
-        if (ch === '\\' && i + 1 < source.length) {
-            copy(source.slice(i, i + 2));
-            i += 2;
-            continue;
-        }
-        if (source.startsWith(delim, i)) {
-            copy(delim);
-            return i + delim.length;
-        }
-        if (!triple && ch === '\n') {
-            return i;
-        }
-        copy(ch);
-        i++;
-    }
-    return i;
-}
-function stripPython(source, blankStrings) {
-    const out = [];
-    let i = 0;
-    while (i < source.length) {
-        const ch = source[i];
-        if (ch === '#') {
-            while (i < source.length && source[i] !== '\n') {
-                out.push(' ');
-                i++;
-            }
-            continue;
-        }
-        if (ch === '"' || ch === "'") {
-            i = consumeString(source, i, out, blankStrings);
-            continue;
-        }
-        out.push(ch);
-        i++;
-    }
-    return out.join('');
-}
-// Strips comments and string literals so checks inspect code tokens only
-function stripPythonStringsAndComments(source) {
-    return stripPython(source, true);
-}
 function frameworkRoot(moduleName) {
     for (const root of FRAMEWORK_ROOTS) {
         if (moduleName === root ||
@@ -33201,43 +33347,9 @@ function frameworkRoot(moduleName) {
     }
     return null;
 }
-function addFramework(found, moduleName) {
-    const root = frameworkRoot(moduleName);
-    if (root && !found.includes(root)) {
-        found.push(root);
-    }
-}
-function addFromImport(found, moduleName, names) {
-    if (moduleName === 'google') {
-        for (const name of names.replace(/[()]/g, '').split(',')) {
-            const base = name.trim().split(/\s+as\s+/)[0].trim();
-            if (base === 'genai' || base === 'generativeai' || base === 'adk') {
-                addFramework(found, `google.${base}`);
-            }
-        }
-        return;
-    }
-    addFramework(found, moduleName);
-}
-function detectFrameworks(content) {
-    const found = [];
-    const code = stripPythonStringsAndComments(content);
-    const fromMatches = code.matchAll(FROM_IMPORT_RE);
-    for (const match of fromMatches) {
-        addFromImport(found, match[1], match[2]);
-    }
-    const withoutFrom = code.replace(FROM_IMPORT_RE, (m) => ' '.repeat(m.length));
-    for (const match of withoutFrom.matchAll(IMPORT_RE)) {
-        for (const part of match[1].split(',')) {
-            addFramework(found, part.trim().split(/\s+as\s+/)[0].trim());
-        }
-    }
-    // Dynamic imports keep their string argument, so scan comment-free source
-    const commentFree = stripPython(content, false);
-    for (const match of commentFree.matchAll(DYNAMIC_IMPORT_RE)) {
-        addFramework(found, match[1]);
-    }
-    return found;
+function detectFrameworks(source) {
+    const roots = (0, python_source_1.importedModules)(source).map(frameworkRoot);
+    return [...new Set(roots.filter((root) => root !== null))];
 }
 // Fence paths past any inner backtick run
 function codeSpan(value) {
@@ -33247,14 +33359,18 @@ function codeSpan(value) {
     const fence = '`'.repeat(longest + 1);
     return `${fence} ${flat} ${fence}`;
 }
-function isWithin(parent, child) {
+// True for the folder itself and for everything below it
+function contains(parent, child) {
     const rel = path.relative(parent, child);
-    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
-// Canonicalizes scan root and rejects symlink or escaping roots
+// Canonicalizes the scan root and rejects symlink or escaping roots
 function resolveScanRoot(workspace, scanPath) {
     const workspaceLex = path.resolve(workspace);
     const fullLex = path.resolve(workspaceLex, scanPath);
+    if (!contains(workspaceLex, fullLex)) {
+        throw new Error(`scan-path is outside the workspace: ${fullLex}`);
+    }
     const stat = fs.lstatSync(fullLex);
     if (stat.isSymbolicLink()) {
         throw new Error(`scan-path is a symbolic link: ${fullLex}`);
@@ -33262,11 +33378,8 @@ function resolveScanRoot(workspace, scanPath) {
     if (!stat.isDirectory()) {
         throw new Error(`scan-path is not a directory: ${fullLex}`);
     }
-    const workspaceReal = fs.realpathSync(workspaceLex);
     const fullReal = fs.realpathSync(fullLex);
-    const lexInside = fullLex === workspaceLex || isWithin(workspaceLex, fullLex);
-    const realInside = fullReal === workspaceReal || isWithin(workspaceReal, fullReal);
-    if (lexInside && !realInside) {
+    if (!contains(fs.realpathSync(workspaceLex), fullReal)) {
         throw new Error(`scan-path resolves outside the workspace: ${fullLex}`);
     }
     return fullReal;
@@ -33281,9 +33394,12 @@ function walkDir(dirPath, results, skippedFiles) {
         throw new Error(`Unable to read directory ${dirPath}: ${message}`);
     }
     for (const entry of entries) {
-        if (entry.isSymbolicLink())
-            continue;
         const fullPath = path.join(dirPath, entry.name);
+        if (entry.isSymbolicLink()) {
+            if (entry.name.endsWith('.py'))
+                skippedFiles.push(fullPath);
+            continue;
+        }
         if (entry.isDirectory()) {
             if (!IGNORED_DIRS.has(entry.name)) {
                 walkDir(fullPath, results, skippedFiles);
@@ -33316,7 +33432,7 @@ function readCandidate(fullPath, results, skippedFiles) {
         skippedFiles.push(fullPath);
         return;
     }
-    if (detectFrameworks(content).length > 0) {
+    if (detectFrameworks((0, python_source_1.readPython)(content)).length > 0) {
         results.push({ filePath: fullPath, content });
     }
 }
@@ -33339,9 +33455,6 @@ function scanDirectoryDetailed(dirPath) {
     walkDir(dirPath, results, skippedFiles);
     return { files: results, skippedFiles };
 }
-function scanDirectory(dirPath) {
-    return scanDirectoryDetailed(dirPath).files;
-}
 function checkPatterns(patterns, code) {
     const matches = [];
     for (const pattern of patterns) {
@@ -33352,29 +33465,30 @@ function checkPatterns(patterns, code) {
     }
     return { pass: matches.length > 0, matches };
 }
-function checkErrorHandling(code) {
-    const tryMatch = code.match(TRY_PATTERN);
-    const exceptMatch = code.match(EXCEPT_PATTERN);
-    if (tryMatch && exceptMatch) {
-        const tryIndex = code.lastIndexOf(tryMatch[0]);
-        const exceptIndex = code.indexOf(exceptMatch[0]);
-        if (tryIndex >= 0 && exceptIndex > tryIndex) {
-            return { pass: true, matches: ['try/except'] };
-        }
-    }
-    return { pass: false, matches: [] };
+function checkErrorHandling(source) {
+    const pass = (0, python_source_1.hasExceptClause)(source);
+    return { pass, matches: pass ? ['try/except'] : [] };
 }
 function analyzeFile(filePath, content) {
-    const frameworks = detectFrameworks(content);
-    const code = stripPythonStringsAndComments(content);
+    const source = (0, python_source_1.readPython)(content);
+    const { code } = source;
     return {
         filePath,
-        frameworks,
+        frameworks: detectFrameworks(source),
         auditTrail: checkPatterns(AUDIT_TRAIL_PATTERNS, code),
         policyEnforcement: checkPatterns(POLICY_PATTERNS, code),
         revocation: checkPatterns(REVOCATION_PATTERNS, code),
         humanOversight: checkPatterns(HUMAN_OVERSIGHT_PATTERNS, code),
-        errorHandling: checkErrorHandling(code),
+        errorHandling: checkErrorHandling(source),
+    };
+}
+// Names files by their path in the repository, never by the runner's path
+function scanWorkspace(workspaceReal, scanRoot) {
+    const inRepository = (filePath) => path.relative(workspaceReal, filePath);
+    const scan = scanDirectoryDetailed(scanRoot);
+    return {
+        results: scan.files.map(({ filePath, content }) => analyzeFile(inRepository(filePath), content)),
+        skippedFiles: scan.skippedFiles.map(inRepository),
     };
 }
 // Ordered governance categories; single source for keys + labels
@@ -33429,13 +33543,6 @@ function gateFailureMessage(gapCount, totalFiles, score, skippedCount) {
         reasons.push(`${skippedCount} Python file(s) were skipped`);
     }
     return `AI agent governance scan failed: ${reasons.join('; ')}`;
-}
-// Prefixes lines the runner would parse as workflow commands
-function sanitizeLogText(text) {
-    return text
-        .split(/\r?\n/)
-        .map((line) => (/^\s*::|^\s*##\[/.test(line) ? `\\${line}` : line))
-        .join('\n');
 }
 function warningLines(skippedFiles) {
     if (skippedFiles.length === 0)
