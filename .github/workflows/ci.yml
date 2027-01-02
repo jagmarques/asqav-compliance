@@ -6,58 +6,48 @@ on:
     branches: [main]
   schedule:
     - cron: "17 6 * * 1"
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
-  lint:
+  # All four checks run in one job: splitting them repeated checkout,
+  # setup-node, and npm ci four times sequentially on the single runner.
+  checks:
     runs-on: [self-hosted, hz-ci-light]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24"
       - run: npm ci
-      - run: npx tsc --noEmit
-
-  test:
-    runs-on: [self-hosted, hz-ci-light]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-      - run: npm ci
-      - run: npm test
-
-  audit:
-    runs-on: [self-hosted, hz-ci-light]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
-
-  dist:
-    runs-on: [self-hosted, hz-ci-light]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-      - run: npm ci
-      - run: npm run build
-      - run: git diff --exit-code -- dist
+      - name: Lint (tsc)
+        run: npx tsc --noEmit
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: npm test
+      - name: Audit runtime dependencies
+        if: ${{ !cancelled() }}
+        run: npm audit --omit=dev --audit-level=high
+      - name: Verify dist matches build
+        if: ${{ !cancelled() }}
+        run: |
+          npm run build
+          git diff --exit-code -- dist
 
   ci-ok:
     if: ${{ always() }}
-    needs: [lint, test, audit, dist]
+    needs: [checks]
     runs-on: [self-hosted, hz-ci-light]
+    timeout-minutes: 5
     steps:
       - name: Gate
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
         run: |
-          if [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.audit.result }}" != "success" ] || [ "${{ needs.dist.result }}" != "success" ]; then
-            echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} audit=${{ needs.audit.result }} dist=${{ needs.dist.result }}"
-            exit 1
-          fi
+          echo "checks=$CHECKS_RESULT"
+          test "$CHECKS_RESULT" = "success"
